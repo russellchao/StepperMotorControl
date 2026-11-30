@@ -45,7 +45,6 @@ typedef struct {
 /* USER CODE BEGIN PD */
 #define MICROSTEP_SETTING 4U
 
-#define OCT_BASE_TICKS_PER_STEP 20U / MICROSTEP_SETTING
 #define OCT_BASE_STEPS_PER_D 200U * MICROSTEP_SETTING
 
 #define SOLENOID_DELAY 10000U
@@ -109,8 +108,9 @@ static void MX_TIM1_Init(void);
 static void MX_TIM2_Init(void);
 /* USER CODE BEGIN PFP */
 static void delay_microseconds(uint16_t us);
-static void initialize_motors(void);
 static bool home_axis_update(home_axis_t *a);
+static void initialize_motors(void);
+static int32_t find_gcf(int32_t dx, int32_t dy);
 static void set_ticks_per_xy_step(int32_t dx, int32_t dy);
 static void oct_start_segment(int32_t stage);
 
@@ -176,6 +176,7 @@ int main(void)
   /* Start the main drawing phase */
   HAL_Delay(1000);
   HAL_TIM_PWM_Start_IT(&htim1, TIM_CHANNEL_1);
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -528,29 +529,36 @@ static void initialize_motors(void)
   y_pos = 0;
 }
 
+int32_t find_gcf(int32_t dx, int32_t dy) {
+    dx = abs(dx);
+    dy = abs(dy);
+
+    while (dy != 0) {
+        int32_t temp = dy;
+        dy = dx % dy;
+        dx = temp;
+    }
+
+    return dx;
+}
+
 static void set_ticks_per_xy_step(int32_t dx, int32_t dy)
 {
-  const int32_t base = (int32_t)OCT_BASE_TICKS_PER_STEP;
-  int32_t adx = abs(dx);
-  int32_t ady = abs(dy);
+  dx = abs(dx);
+  dy = abs(dy);
 
-  if (adx == 0 && ady == 0)            /* no movement */
+  if (dx == 0 && dy == 0)            /* no movement */
   {
     oct_x_ticks_per_step = 0;
     oct_y_ticks_per_step = 0;
     return;
   }
 
-  if (adx >= ady)                      /* X is the major axis */
-  {
-    oct_x_ticks_per_step = base;
-    oct_y_ticks_per_step = (ady == 0) ? 0 : (base * adx + ady / 2) / ady;  /* rounded */
-  }
-  else                                 /* Y is the major axis */
-  {
-    oct_y_ticks_per_step = base;
-    oct_x_ticks_per_step = (adx == 0) ? 0 : (base * ady + adx / 2) / adx;  /* rounded */
-  }
+  int32_t gcf = find_gcf(dx, dy);
+
+  // Multiply by 5 such that the quickest either motor can move is 5 ticks (500us) per step. 1 tick/step is too fast.
+  oct_x_ticks_per_step = (dy == 0) ? 5 : (dy / gcf) * 5;
+  oct_y_ticks_per_step = (dx == 0) ? 5 : (dx / gcf) * 5;
 }
 
 /**
