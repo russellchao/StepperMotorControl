@@ -28,7 +28,17 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+typedef enum { HOME_BACKOFF, HOME_SEEK, HOME_OFFSET, HOME_DONE } home_phase_t;
 
+typedef struct {
+  uint16_t     pul_pin;
+  uint16_t     dir_pin;
+  uint16_t     sensor_pin;
+  uint32_t     backoff_steps;   /* phase 1: steps away from the sensor */
+  uint32_t     offset_steps;    /* phase 3: steps from the sensor to the start position */
+  home_phase_t phase;
+  uint32_t     count;
+} home_axis_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -71,8 +81,8 @@ TIM_HandleTypeDef htim2;
 volatile bool x_init_phase1, x_init_phase2;
 volatile bool y_init_phase1, y_init_phase2;
 
-volatile int32_t x_pos = 0;
-volatile int32_t y_pos = 0;
+volatile int32_t x_pos;
+volatile int32_t y_pos;
 
 static const int32_t oct_x[OCT_LEN] = {1, 3, 4, 4, 3, 1, 0, 0, 1}; // Note: The last index is the same as the first
 static const int32_t oct_y[OCT_LEN] = {0, 0, 3, 5, 8, 8, 5, 3, 0};
@@ -98,10 +108,9 @@ static void MX_DAC1_Init(void);
 static void MX_TIM1_Init(void);
 static void MX_TIM2_Init(void);
 /* USER CODE BEGIN PFP */
-static void delay_us(uint16_t us);
-static void motor_init_step_once(uint16_t PUL_pin);
-static void initialize_x_motor();
-static void initialize_y_motor();
+static void delay_microseconds(uint16_t us);
+static void initialize_motors(void);
+static bool home_axis_update(home_axis_t *a);
 static void set_ticks_per_xy_step(int32_t dx, int32_t dy);
 static void oct_start_segment(int32_t stage);
 
@@ -154,8 +163,7 @@ int main(void)
 
   /* Move the motors to their respective starting position */
   HAL_TIM_Base_Start(&htim2);
-  initialize_x_motor();
-  initialize_y_motor();
+  initialize_motors();
   HAL_TIM_Base_Stop(&htim2);
 
   /* Load the first segment (sets DIR pins) before the timer starts ticking.
@@ -165,6 +173,8 @@ int main(void)
 
   solenoid_tick_count = 0;
 
+  /* Start the main drawing phase */
+  HAL_Delay(1000);
   HAL_TIM_PWM_Start_IT(&htim1, TIM_CHANNEL_1);
   /* USER CODE END 2 */
 
@@ -433,72 +443,89 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-static void delay_us(uint16_t us)
+static void delay_microseconds(uint16_t us)
 {
     __HAL_TIM_SET_COUNTER(&htim2, 0);
     while (__HAL_TIM_GET_COUNTER(&htim2) < us);
 }
 
-static void motor_init_step_once(uint16_t PUL_pin)
+/* Advance one axis's homing state machine.
+   Returns true if this axis should take a step on this cycle. */
+static bool home_axis_update(home_axis_t *a)
 {
-    HAL_GPIO_WritePin(GPIOA, PUL_pin, GPIO_PIN_SET);    /* rising edge = 1 step */
-    delay_us(200);
-    HAL_GPIO_WritePin(GPIOA, PUL_pin, GPIO_PIN_RESET);
-    delay_us(200);
+  switch (a->phase)
+  {
+	case HOME_BACKOFF:
+	  /* Init Phase 1: Step away from the optical sensor for a fixed step count to ensure
+	   * it will capture the motor at the same position during every seeking phase.
+	   *
+	   * +dir, fixed step count
+	   * */
+	  if (a->count < a->backoff_steps) { a->count++; return true; }
+	  a->phase = HOME_SEEK;
+	  a->count = 0;
+	  HAL_GPIO_WritePin(GPIOA, a->dir_pin, GPIO_PIN_SET);    /* toward the sensor */
+	  return false;                            /* skip a cycle = DIR setup time */
+
+	case HOME_SEEK:
+		/* Init Phase 2: Move the motor towards their optical sensor.
+		 *
+		 * -dir until the sensor trips */
+	  if (HAL_GPIO_ReadPin(GPIOA, a->sensor_pin) == GPIO_PIN_SET)
+	  {
+		a->phase = HOME_OFFSET;
+		a->count = 0;
+
+		// During offsetting, the X motor moves in the +X direction while the Y motor moves in the -Y direction
+		if (a->dir_pin == X_DIR_PIN)
+			HAL_GPIO_WritePin(GPIOA, a->dir_pin, GPIO_PIN_RESET); /* away from the sensor */
+
+		return false;
+	  }
+	  if (++a->count > HOME_MAX_STEPS)
+		Error_Handler();                       /* sensor never tripped */
+	  return true;
+
+	case HOME_OFFSET:
+	  /* Init Phase 3: Move the motors to their starting position for X and Y calibration.
+	   *
+	   * +dir (X motor) and -dir (Y motor) to the start position */
+	  if (a->count < a->offset_steps) { a->count++; return true; }
+	  a->phase = HOME_DONE;
+	  return false;
+
+	default:
+	  return false;
+  }
 }
 
-static void initialize_x_motor(void)
+static void initialize_motors(void)
 {
-    /* Phase 1: move away from the sensor (+X, DIR LOW) */
-    HAL_GPIO_WritePin(GPIOA, X_DIR_PIN, GPIO_PIN_RESET);
-    HAL_Delay(1);                                         /* DIR setup time */
-    for (uint32_t i = 0; i < OCT_BASE_STEPS_PER_D; i++)
-        motor_init_step_once(X_PUL_PIN);
+  home_axis_t x = { X_PUL_PIN, X_DIR_PIN, X_OPTICAL_PIN,
+                    5000U, 100U, HOME_BACKOFF, 0 };
+  home_axis_t y = { Y_PUL_PIN, Y_DIR_PIN, Y_OPTICAL_PIN,
+                    12000U, 8000U, HOME_BACKOFF, 0 };
 
-    /* Phase 2: move toward the sensor (-X, DIR HIGH) until it trips */
-    HAL_GPIO_WritePin(GPIOA, X_DIR_PIN, GPIO_PIN_SET);
-    HAL_Delay(1);
-    uint32_t steps = 0;
-    while (HAL_GPIO_ReadPin(GPIOA, X_OPTICAL_PIN) != GPIO_PIN_SET)
-    {
-        motor_init_step_once(X_PUL_PIN);
-        if (++steps > HOME_MAX_STEPS)
-            Error_Handler();                              /* sensor never tripped */
-    }
+  /* Phase 1 direction for both axes: away from the sensors */
+  HAL_GPIO_WritePin(GPIOA, X_DIR_PIN | Y_DIR_PIN, GPIO_PIN_RESET);
+  HAL_Delay(1);                                /* DIR setup time */
 
-    HAL_GPIO_WritePin(GPIOA, X_DIR_PIN, GPIO_PIN_RESET);
-    	HAL_Delay(1);                                         /* DIR setup time */
-    	for (uint32_t i = 0; i < 4000; i++)
-    		motor_init_step_once(X_PUL_PIN);
+  while (x.phase != HOME_DONE || y.phase != HOME_DONE)
+  {
+    uint16_t mask = 0;
+    if (home_axis_update(&x)) mask |= x.pul_pin;
+    if (home_axis_update(&y)) mask |= y.pul_pin;
 
-    x_pos = 0;
-}
+    if (mask)
+      HAL_GPIO_WritePin(GPIOA, mask, GPIO_PIN_SET);   /* rising edge(s) */
 
-static void initialize_y_motor(void)
-{
-	/* Phase 1: move away from the sensor (+Y, DIR LOW) */
-	HAL_GPIO_WritePin(GPIOA, Y_DIR_PIN, GPIO_PIN_RESET);
-	HAL_Delay(1);                                         /* DIR setup time */
-	for (uint32_t i = 0; i < OCT_BASE_STEPS_PER_D; i++)
-		motor_init_step_once(Y_PUL_PIN);
+    delay_microseconds(200);
+    HAL_GPIO_WritePin(GPIOA, X_PUL_PIN | Y_PUL_PIN, GPIO_PIN_RESET);
+    delay_microseconds(200);
+  }
 
-	/* Phase 2: move toward the sensor (-Y, DIR HIGH) until it trips */
-	HAL_GPIO_WritePin(GPIOA, Y_DIR_PIN, GPIO_PIN_SET);
-	HAL_Delay(1);
-	uint32_t steps = 0;
-	while (HAL_GPIO_ReadPin(GPIOA, Y_OPTICAL_PIN) != GPIO_PIN_SET)
-	{
-		motor_init_step_once(Y_PUL_PIN);
-		if (++steps > HOME_MAX_STEPS)
-			Error_Handler();                              /* sensor never tripped */
-	}
-
-	HAL_GPIO_WritePin(GPIOA, Y_DIR_PIN, GPIO_PIN_RESET);
-	HAL_Delay(1);                                         /* DIR setup time */
-	for (uint32_t i = 0; i < 5000; i++)
-		motor_init_step_once(Y_PUL_PIN);
-
-	y_pos = 20;
+  x_pos = 0;
+  y_pos = 0;
 }
 
 static void set_ticks_per_xy_step(int32_t dx, int32_t dy)
