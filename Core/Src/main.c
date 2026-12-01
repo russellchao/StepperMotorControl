@@ -44,14 +44,10 @@ typedef struct {
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define MICROSTEP_SETTING 4U
-
-#define OCT_BASE_STEPS_PER_D 200U * MICROSTEP_SETTING
-
+#define BASE_STEPS_PER_D 200U * MICROSTEP_SETTING /* The number of motor steps that represent a change of 1 in X and Y */
+#define BASE_TICKS_PER_STEP 5U /* The absolute minimum number of clock ticks (from TIM1) per motor step */
 #define SOLENOID_DELAY 10000U
-
-#define HOME_MAX_STEPS 20000U * MICROSTEP_SETTING  /* safety limit so homing can't hang forever */
-
-#define OCT_LEN 9U   /* 8 vertices + closing point (same as the first) */
+#define HOME_MAX_STEPS 20000U * MICROSTEP_SETTING  /* safety limit so homing during motor init can't hang forever */
 
 /* Pins */
 #define X_PUL_PIN GPIO_PIN_0
@@ -83,6 +79,7 @@ volatile bool y_init_phase1, y_init_phase2;
 volatile int32_t x_pos;
 volatile int32_t y_pos;
 
+#define OCT_LEN 9U   /* 8 vertices + closing point (same as the first) */
 static const int32_t oct_x[OCT_LEN] = {1, 3, 4, 4, 3, 1, 0, 0, 1}; // Note: The last index is the same as the first
 static const int32_t oct_y[OCT_LEN] = {0, 0, 3, 5, 8, 8, 5, 3, 0};
 
@@ -557,8 +554,8 @@ static void set_ticks_per_xy_step(int32_t dx, int32_t dy)
   int32_t gcf = find_gcf(dx, dy);
 
   // Multiply by 5 such that the quickest either motor can move is 5 ticks (500us) per step. 1 tick/step is too fast.
-  oct_x_ticks_per_step = (dy == 0) ? 5 : (dy / gcf) * 5;
-  oct_y_ticks_per_step = (dx == 0) ? 5 : (dx / gcf) * 5;
+  oct_x_ticks_per_step = (dy == 0) ? BASE_TICKS_PER_STEP : (dy / gcf) * BASE_TICKS_PER_STEP;
+  oct_y_ticks_per_step = (dx == 0) ? BASE_TICKS_PER_STEP : (dx / gcf) * BASE_TICKS_PER_STEP;
 }
 
 /**
@@ -574,8 +571,8 @@ static void oct_start_segment(int32_t stage)
   HAL_GPIO_WritePin(GPIOA, X_DIR_PIN, (dx >= 0) ? GPIO_PIN_RESET : GPIO_PIN_SET);
   HAL_GPIO_WritePin(GPIOA, Y_DIR_PIN, (dy >= 0) ? GPIO_PIN_RESET : GPIO_PIN_SET);
 
-  oct_x_steps_left = (uint32_t)abs(dx) * OCT_BASE_STEPS_PER_D;
-  oct_y_steps_left = (uint32_t)abs(dy) * OCT_BASE_STEPS_PER_D;
+  oct_x_steps_left = (uint32_t)abs(dx) * BASE_STEPS_PER_D;
+  oct_y_steps_left = (uint32_t)abs(dy) * BASE_STEPS_PER_D;
 
   set_ticks_per_xy_step(dx, dy);
 
