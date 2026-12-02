@@ -45,6 +45,8 @@ typedef struct {
 /* USER CODE BEGIN PD */
 #define MICROSTEP_SETTING 4U
 #define HOME_MAX_STEPS 20000U * MICROSTEP_SETTING  /* safety limit so homing during motor init can't hang forever */
+#define MAX_X 16000U
+#define MAX_Y 38000U
 
 /* GPIO Pins */
 #define X_PUL_PIN GPIO_PIN_0
@@ -102,6 +104,8 @@ static bool home_axis_update(home_axis_t *a);
 static void initialize_motors(void);
 static void oct_start_segment(int32_t stage);
 
+static void find_max_xy(int32_t dx, int32_t dy);
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -153,39 +157,41 @@ int main(void)
   initialize_motors();
   HAL_TIM_Base_Stop(&htim3);
 
-  /* Load the first segment (sets TIM PSC/ARR, and DIR pins) before the timer starts ticking.
-     Assumes the pen starts at (oct_x[0], oct_y[0]). */
-  oct_x_finished_stage = true;
-  oct_y_finished_stage = true;
+  find_max_xy(MAX_X, MAX_Y);
 
-  oct_current_stage = 0;
-  oct_start_segment(oct_current_stage);
-
-  /* USER CODE END 2 */
-
-  /* Infinite loop */
-  /* USER CODE BEGIN WHILE */
-  while (1)
-  {
-    /* USER CODE END WHILE */
-
-    /* USER CODE BEGIN 3 */
-	  if (oct_x_finished_stage && oct_y_finished_stage)
-	  {
-		  if (oct_current_stage + 1 >= (int32_t)(OCT_LEN - 1))
-		  {
-			  HAL_GPIO_TogglePin(GPIOA, SOLENOID_PIN);
-			  HAL_Delay(1000);
-			  oct_current_stage = 0;
-		  }
-	  	  else
-	  	  {
-	  		  oct_current_stage++;
-	  	  }
-
-		  oct_start_segment(oct_current_stage);
-	  }
-  }
+//  /* Load the first segment (sets TIM PSC/ARR, and DIR pins) before the timer starts ticking.
+//     Assumes the pen starts at (oct_x[0], oct_y[0]). */
+//  oct_x_finished_stage = true;
+//  oct_y_finished_stage = true;
+//
+//  oct_current_stage = 0;
+//  oct_start_segment(oct_current_stage);
+//
+//  /* USER CODE END 2 */
+//
+//  /* Infinite loop */
+//  /* USER CODE BEGIN WHILE */
+//  while (1)
+//  {
+//    /* USER CODE END WHILE */
+//
+//    /* USER CODE BEGIN 3 */
+//	  if (oct_x_finished_stage && oct_y_finished_stage)
+//	  {
+//		  if (oct_current_stage + 1 >= (int32_t)(OCT_LEN - 1))
+//		  {
+//			  HAL_GPIO_TogglePin(GPIOA, SOLENOID_PIN);
+//			  HAL_Delay(1000);
+//			  oct_current_stage = 0;
+//		  }
+//	  	  else
+//	  	  {
+//	  		  oct_current_stage++;
+//	  	  }
+//
+//		  oct_start_segment(oct_current_stage);
+//	  }
+//  }
   /* USER CODE END 3 */
 }
 
@@ -549,6 +555,21 @@ static void initialize_motors(void)
   y_pos = 0;
 }
 
+static void find_max_xy(int32_t dx, int32_t dy)
+{
+	oct_x_steps_left = dx;
+	__HAL_TIM_SET_AUTORELOAD(&htim1, 299);
+
+	oct_y_steps_left = dy;
+	__HAL_TIM_SET_AUTORELOAD(&htim2, 299);
+
+	HAL_GPIO_WritePin(GPIOA, X_DIR_PIN, GPIO_PIN_RESET);
+	HAL_GPIO_WritePin(GPIOA, Y_DIR_PIN, GPIO_PIN_RESET);
+
+	HAL_TIM_PWM_Start_IT(&htim1, TIM_CHANNEL_1);
+	HAL_TIM_PWM_Start_IT(&htim2, TIM_CHANNEL_1);
+}
+
 /**
   * Load segment `stage` -> `stage + 1`: set DIR pins, exact step counts,
   * and (possibly rounded) tick intervals. Call only while PUL pins are low.
@@ -572,15 +593,17 @@ static void oct_start_segment(int32_t stage)
   {
 	  oct_x_finished_stage = false;
 	  __HAL_TIM_SET_AUTORELOAD(&htim1, dy == 0 ? 499 : dy - 1); // The X motor moves a step every abs(dy) TIM1 ticks
-	  HAL_TIM_PWM_Start_IT(&htim1, TIM_CHANNEL_1);
   }
 
   if (oct_y_steps_left > 0)
   {
 	  oct_y_finished_stage = false;
 	  __HAL_TIM_SET_AUTORELOAD(&htim2, dx == 0 ? 499 : dx - 1); // The Y motor moves a step every abs(dx) TIM2 ticks
-	  HAL_TIM_PWM_Start_IT(&htim2, TIM_CHANNEL_1);
   }
+
+  // Start both motors as close to each other as possible
+  if (!oct_x_finished_stage) HAL_TIM_PWM_Start_IT(&htim1, TIM_CHANNEL_1);
+  if (!oct_y_finished_stage) HAL_TIM_PWM_Start_IT(&htim2, TIM_CHANNEL_1);
 }
 
 /**
