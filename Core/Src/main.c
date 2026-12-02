@@ -44,11 +44,9 @@ typedef struct {
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define MICROSTEP_SETTING 4U
-#define BASE_TICKS_PER_STEP 5U /* The absolute minimum number of clock ticks (from TIM1) per motor step */
-#define SOLENOID_DELAY 10000U
 #define HOME_MAX_STEPS 20000U * MICROSTEP_SETTING  /* safety limit so homing during motor init can't hang forever */
 
-/* Pins */
+/* GPIO Pins */
 #define X_PUL_PIN GPIO_PIN_0
 #define Y_PUL_PIN GPIO_PIN_1
 #define X_DIR_PIN GPIO_PIN_5
@@ -66,10 +64,9 @@ typedef struct {
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
-DAC_HandleTypeDef hdac1;
-
 TIM_HandleTypeDef htim1;
 TIM_HandleTypeDef htim2;
+TIM_HandleTypeDef htim3;
 
 /* USER CODE BEGIN PV */
 volatile bool x_init_phase1, x_init_phase2;
@@ -79,35 +76,30 @@ volatile int32_t x_pos;
 volatile int32_t y_pos;
 
 #define OCT_LEN 9U   /* 8 vertices + closing point (same as the first) */
-static const int32_t oct_x[OCT_LEN] = {800, 2400, 3200, 3200, 2400, 800, 0, 0, 800}; // Note: The last index is the same as the first
-static const int32_t oct_y[OCT_LEN] = {0, 0, 2400, 4000, 6400, 6400, 4000, 2400, 0};
+static const int32_t oct_x[OCT_LEN] = {801, 2402, 3201, 3201, 2400, 801,  0,    0,     801}; // Note: The last index is the same as the first
+static const int32_t oct_y[OCT_LEN] = {0,   0,    2399, 4007, 6398, 6398, 4005, 2401,  0  };
 
 volatile int32_t oct_current_stage = 0;
-volatile int32_t oct_x_ticks_per_step = 0;
-volatile int32_t oct_y_ticks_per_step = 0;
+volatile bool oct_x_finished_stage;
+volatile bool oct_y_finished_stage;
 
-/* Per-segment progress. Step counts are exact; tick intervals may be rounded. */
 volatile uint32_t oct_x_steps_left = 0;
 volatile uint32_t oct_y_steps_left = 0;
 volatile int32_t  oct_x_tick_count = 0;
 volatile int32_t  oct_y_tick_count = 0;
-
-volatile int32_t solenoid_tick_count = 0;
 
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
-static void MX_DAC1_Init(void);
 static void MX_TIM1_Init(void);
 static void MX_TIM2_Init(void);
+static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
 static void delay_microseconds(uint16_t us);
 static bool home_axis_update(home_axis_t *a);
 static void initialize_motors(void);
-static int32_t find_gcf(int32_t dx, int32_t dy);
-static void set_ticks_per_xy_step(int32_t dx, int32_t dy);
 static void oct_start_segment(int32_t stage);
 
 /* USER CODE END PFP */
@@ -146,11 +138,10 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
-  MX_DAC1_Init();
   MX_TIM1_Init();
   MX_TIM2_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
-  HAL_DAC_Start(&hdac1, DAC_CHANNEL_1);
 
   /* Raise the solenoid pin and don't let the motors move on startup */
   HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_RESET);
@@ -158,20 +149,17 @@ int main(void)
   HAL_GPIO_WritePin(GPIOA, SOLENOID_PIN, GPIO_PIN_RESET);
 
   /* Move the motors to their respective starting position */
-  HAL_TIM_Base_Start(&htim2);
+  HAL_TIM_Base_Start(&htim3);
   initialize_motors();
-  HAL_TIM_Base_Stop(&htim2);
+  HAL_TIM_Base_Stop(&htim3);
 
-  /* Load the first segment (sets DIR pins) before the timer starts ticking.
+  /* Load the first segment (sets TIM PSC/ARR, and DIR pins) before the timer starts ticking.
      Assumes the pen starts at (oct_x[0], oct_y[0]). */
+  oct_x_finished_stage = true;
+  oct_y_finished_stage = true;
+
   oct_current_stage = 0;
   oct_start_segment(oct_current_stage);
-
-  solenoid_tick_count = 0;
-
-  /* Start the main drawing phase */
-  HAL_Delay(1000);
-  HAL_TIM_PWM_Start_IT(&htim1, TIM_CHANNEL_1);
 
   /* USER CODE END 2 */
 
@@ -182,6 +170,21 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+	  if (oct_x_finished_stage && oct_y_finished_stage)
+	  {
+		  if (oct_current_stage + 1 >= (int32_t)(OCT_LEN - 1))
+		  {
+			  HAL_GPIO_TogglePin(GPIOA, SOLENOID_PIN);
+			  HAL_Delay(1000);
+			  oct_current_stage = 0;
+		  }
+	  	  else
+	  	  {
+	  		  oct_current_stage++;
+	  	  }
+
+		  oct_start_segment(oct_current_stage);
+	  }
   }
   /* USER CODE END 3 */
 }
@@ -224,53 +227,15 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
-  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_TIM1|RCC_PERIPHCLK_TIM2;
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_TIM1|RCC_PERIPHCLK_TIM2
+                              |RCC_PERIPHCLK_TIM34;
   PeriphClkInit.Tim1ClockSelection = RCC_TIM1CLK_HCLK;
   PeriphClkInit.Tim2ClockSelection = RCC_TIM2CLK_HCLK;
+  PeriphClkInit.Tim34ClockSelection = RCC_TIM34CLK_HCLK;
   if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
   {
     Error_Handler();
   }
-}
-
-/**
-  * @brief DAC1 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_DAC1_Init(void)
-{
-
-  /* USER CODE BEGIN DAC1_Init 0 */
-
-  /* USER CODE END DAC1_Init 0 */
-
-  DAC_ChannelConfTypeDef sConfig = {0};
-
-  /* USER CODE BEGIN DAC1_Init 1 */
-
-  /* USER CODE END DAC1_Init 1 */
-
-  /** DAC Initialization
-  */
-  hdac1.Instance = DAC1;
-  if (HAL_DAC_Init(&hdac1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-
-  /** DAC channel OUT1 config
-  */
-  sConfig.DAC_Trigger = DAC_TRIGGER_NONE;
-  sConfig.DAC_OutputBuffer = DAC_OUTPUTBUFFER_ENABLE;
-  if (HAL_DAC_ConfigChannel(&hdac1, &sConfig, DAC_CHANNEL_1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN DAC1_Init 2 */
-
-  /* USER CODE END DAC1_Init 2 */
-
 }
 
 /**
@@ -296,7 +261,7 @@ static void MX_TIM1_Init(void)
   htim1.Instance = TIM1;
   htim1.Init.Prescaler = 71;
   htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim1.Init.Period = 99;
+  htim1.Init.Period = 0;
   htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim1.Init.RepetitionCounter = 0;
   htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
@@ -367,6 +332,7 @@ static void MX_TIM2_Init(void)
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
 
   /* USER CODE BEGIN TIM2_Init 1 */
 
@@ -374,7 +340,7 @@ static void MX_TIM2_Init(void)
   htim2.Instance = TIM2;
   htim2.Init.Prescaler = 71;
   htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 4294967295;
+  htim2.Init.Period = 0;
   htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
@@ -386,15 +352,73 @@ static void MX_TIM2_Init(void)
   {
     Error_Handler();
   }
+  if (HAL_TIM_OC_Init(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
   sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
   sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
   if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
   {
     Error_Handler();
   }
+  sConfigOC.OCMode = TIM_OCMODE_TIMING;
+  sConfigOC.Pulse = 0;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  if (HAL_TIM_OC_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
   /* USER CODE BEGIN TIM2_Init 2 */
 
   /* USER CODE END TIM2_Init 2 */
+  HAL_TIM_MspPostInit(&htim2);
+
+}
+
+/**
+  * @brief TIM3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM3_Init(void)
+{
+
+  /* USER CODE BEGIN TIM3_Init 0 */
+
+  /* USER CODE END TIM3_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM3_Init 1 */
+
+  /* USER CODE END TIM3_Init 1 */
+  htim3.Instance = TIM3;
+  htim3.Init.Prescaler = 71;
+  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim3.Init.Period = 65535;
+  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim3, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM3_Init 2 */
+
+  /* USER CODE END TIM3_Init 2 */
 
 }
 
@@ -442,8 +466,8 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 static void delay_microseconds(uint16_t us)
 {
-    __HAL_TIM_SET_COUNTER(&htim2, 0);
-    while (__HAL_TIM_GET_COUNTER(&htim2) < us);
+    __HAL_TIM_SET_COUNTER(&htim3, 0);
+    while (__HAL_TIM_GET_COUNTER(&htim3) < us);
 }
 
 /* Advance one axis's homing state machine.
@@ -525,37 +549,6 @@ static void initialize_motors(void)
   y_pos = 0;
 }
 
-int32_t find_gcf(int32_t dx, int32_t dy) {
-    dx = abs(dx);
-    dy = abs(dy);
-
-    while (dy != 0) {
-        int32_t temp = dy;
-        dy = dx % dy;
-        dx = temp;
-    }
-
-    return dx;
-}
-
-static void set_ticks_per_xy_step(int32_t dx, int32_t dy)
-{
-  dx = abs(dx);
-  dy = abs(dy);
-
-  if (dx == 0 && dy == 0)            /* no movement */
-  {
-    oct_x_ticks_per_step = 0;
-    oct_y_ticks_per_step = 0;
-    return;
-  }
-
-  int32_t gcf = find_gcf(dx, dy);
-
-  oct_x_ticks_per_step = (dy == 0) ? BASE_TICKS_PER_STEP : (dy / gcf) * BASE_TICKS_PER_STEP;
-  oct_y_ticks_per_step = (dx == 0) ? BASE_TICKS_PER_STEP : (dx / gcf) * BASE_TICKS_PER_STEP;
-}
-
 /**
   * Load segment `stage` -> `stage + 1`: set DIR pins, exact step counts,
   * and (possibly rounded) tick intervals. Call only while PUL pins are low.
@@ -569,13 +562,25 @@ static void oct_start_segment(int32_t stage)
   HAL_GPIO_WritePin(GPIOA, X_DIR_PIN, (dx >= 0) ? GPIO_PIN_RESET : GPIO_PIN_SET);
   HAL_GPIO_WritePin(GPIOA, Y_DIR_PIN, (dy >= 0) ? GPIO_PIN_RESET : GPIO_PIN_SET);
 
-  oct_x_steps_left = (uint32_t)abs(dx);
-  oct_y_steps_left = (uint32_t)abs(dy);
+  dx = (uint32_t)abs(dx);
+  dy = (uint32_t)abs(dy);
 
-  set_ticks_per_xy_step(dx, dy);
+  oct_x_steps_left = dx;
+  oct_y_steps_left = dy;
 
-  oct_x_tick_count = 0;
-  oct_y_tick_count = 0;
+  if (oct_x_steps_left > 0)
+  {
+	  oct_x_finished_stage = false;
+	  __HAL_TIM_SET_AUTORELOAD(&htim1, dy == 0 ? 499 : dy - 1); // The X motor moves a step every abs(dy) TIM1 ticks
+	  HAL_TIM_PWM_Start_IT(&htim1, TIM_CHANNEL_1);
+  }
+
+  if (oct_y_steps_left > 0)
+  {
+	  oct_y_finished_stage = false;
+	  __HAL_TIM_SET_AUTORELOAD(&htim2, dx == 0 ? 499 : dx - 1); // The Y motor moves a step every abs(dx) TIM2 ticks
+	  HAL_TIM_PWM_Start_IT(&htim2, TIM_CHANNEL_1);
+  }
 }
 
 /**
@@ -587,63 +592,26 @@ void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *htim)
 {
   if (htim->Instance == TIM1 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
   {
-	  /* Main interrupt: fires every tick (100 microseconds) and drives BOTH axes. */
+	  HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_SET);
+	  HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_RESET);
 
-	  /* 1. End any PUL pulse started on the previous tick (pulse width = 1 tick). */
-	  HAL_GPIO_WritePin(GPIOA, X_PUL_PIN | Y_PUL_PIN, GPIO_PIN_RESET);
-
-
-	  /* 2. Segment finished? Both axes must have taken their exact step count.
-	        Done here, with PUL low, so DIR changes a full tick before the next
-	        rising edge. */
-	  if (oct_x_steps_left == 0 && oct_y_steps_left == 0)
+	  if (--oct_x_steps_left == 0)
 	  {
-		  if (oct_current_stage + 1 >= (int32_t)(OCT_LEN - 1))
-		  {
-			  /* Back at the start. Introduce a 1s delay (10000 ticks) for the solenoid pen to rise/drop.
-			   * The pen will draw every other cycle while it's dropped. */
-			  if (solenoid_tick_count < SOLENOID_DELAY)
-			  {
-				  // During delay
-				  if (solenoid_tick_count == 0)
-					  HAL_GPIO_TogglePin(GPIOA, SOLENOID_PIN);
-				  solenoid_tick_count++;
-				  return;
-			  }
-			  else
-			  {
-				  // End of delay
-				  oct_current_stage = 0;
-				  solenoid_tick_count = 0;
-			  }
-
-		  }
-		  else
-		  {
-			  oct_current_stage++;
-		  }
-		  oct_start_segment(oct_current_stage);
-
-		  return;
+		  oct_x_finished_stage = true;
+		  HAL_TIM_PWM_Stop_IT(&htim1, TIM_CHANNEL_1);
 	  }
+  }
 
-	  /* 3. X axis: step when its interval elapses, until its steps run out. */
-	  if (oct_x_steps_left > 0 && ++oct_x_tick_count >= oct_x_ticks_per_step)
+  if (htim->Instance == TIM2 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
+  {
+	  HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_SET);
+	  HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_RESET);
+
+	  if (--oct_y_steps_left == 0)
 	  {
-		  oct_x_tick_count = 0;
-		  HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_SET);   /* rising edge */
-		  oct_x_steps_left--;
+		  oct_y_finished_stage = true;
+		  HAL_TIM_PWM_Stop_IT(&htim2, TIM_CHANNEL_1);
 	  }
-
-	  /* 4. Y axis: same, with its own interval and count. */
-	  if (oct_y_steps_left > 0 && ++oct_y_tick_count >= oct_y_ticks_per_step)
-	  {
-		  oct_y_tick_count = 0;
-		  HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_SET);
-		  oct_y_steps_left--;
-	  }
-
-	  return;
   }
 }
 
