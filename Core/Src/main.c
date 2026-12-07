@@ -20,6 +20,7 @@
 #include "main.h"
 #include <stdlib.h>
 #include <stdbool.h>
+#include <math.h>
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -43,23 +44,31 @@ typedef struct {
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define MICROSTEP_SETTING 1U
+#define HOME_MAX_STEPS    30000U * MICROSTEP_SETTING  /* safety limit so homing during motor init can't hang forever */
+
 #define MAX(a, b) (((a) > (b)) ? (a) : (b))
 
-#define MICROSTEP_SETTING 1U
-#define HOME_MAX_STEPS 30000U * MICROSTEP_SETTING  /* safety limit so homing during motor init can't hang forever */
+#define TIM_CLK_FREQ 72000000
+#define TICK_FREQ    (TIM_CLK_FREQ / 12U)          /* 6 MHz: timer tick rate with PSC = 11 */
+#define X_BASE_FREQ  ((float)TICK_FREQ / MAX_Y)    /* 631.6 Hz: X speed with ARR = 9500 (MAX_Y) - 1 */
+#define Y_BASE_FREQ  ((float)TICK_FREQ / MAX_X)    /* 1500 Hz:  Y speed with ARR = 4000 (MAX_X) - 1 */
 
-#define MAX_X 4000U
-#define MAX_Y 9500U
+#define X_MAX_FREQ   700.0f                        /* TIM1 / X motor limit */
+#define Y_MAX_FREQ   2000.0f                       /* TIM2 / Y motor limit */
+
+#define MAX_X 		 4000U
+#define MAX_Y 		 9500U
 #define MAX_XY_RATIO (float)MAX_Y / (float)MAX_X  /* Cast #defines to float since two #defines as ints perform int division */
 
 /* GPIO Pins */
-#define X_PUL_PIN GPIO_PIN_0
-#define Y_PUL_PIN GPIO_PIN_1
-#define X_DIR_PIN GPIO_PIN_5
-#define Y_DIR_PIN GPIO_PIN_6
-#define X_OPTICAL_PIN GPIO_PIN_8
-#define Y_OPTICAL_PIN GPIO_PIN_9
-#define SOLENOID_PIN GPIO_PIN_7
+#define X_PUL_PIN 	  	GPIO_PIN_0
+#define Y_PUL_PIN 	  	GPIO_PIN_1
+#define X_DIR_PIN 	  	GPIO_PIN_5
+#define Y_DIR_PIN	 	GPIO_PIN_6
+#define X_OPTICAL_PIN  	GPIO_PIN_8
+#define Y_OPTICAL_PIN  	GPIO_PIN_9
+#define SOLENOID_PIN   	GPIO_PIN_7
 
 
 /* USER CODE END PD */
@@ -86,9 +95,8 @@ volatile int32_t y_pos;
 //static const int32_t oct_y[OCT_LEN] = {0,   0,    2399, 4007, 6398, 6398, 4005, 2401, 2201, 0  };
 
 #define OCT_LEN 3U   /* 8 vertices + closing point (same as the first) */
-static const int32_t oct_x[OCT_LEN] = {0, 500, 0}; // Note: The last index is the same as the first
-static const int32_t oct_y[OCT_LEN] = {0, 2000, 0};
-
+static const int32_t oct_x[OCT_LEN] = {0, 2000, 0}; // Note: The last index is the same as the first
+static const int32_t oct_y[OCT_LEN] = {0, 8000, 0};
 
 volatile int32_t oct_current_stage = 0;
 volatile bool oct_x_finished_stage;
@@ -111,6 +119,7 @@ static void MX_TIM3_Init(void);
 static void delay_microseconds(uint16_t us);
 static bool home_axis_update(home_axis_t *a);
 static void initialize_motors(void);
+static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr);
 static void oct_start_segment(int32_t stage);
 
 /* USER CODE END PFP */
@@ -535,31 +544,52 @@ static bool home_axis_update(home_axis_t *a)
 
 static void initialize_motors(void)
 {
-  home_axis_t x = { X_PUL_PIN, X_DIR_PIN, X_OPTICAL_PIN,
+	home_axis_t x = { X_PUL_PIN, X_DIR_PIN, X_OPTICAL_PIN,
                     2000U, 20U, HOME_BACKOFF, 0 };
-  home_axis_t y = { Y_PUL_PIN, Y_DIR_PIN, Y_OPTICAL_PIN,
+	home_axis_t y = { Y_PUL_PIN, Y_DIR_PIN, Y_OPTICAL_PIN,
                     4000U, 2200U, HOME_BACKOFF, 0 };
 
-  /* Phase 1 direction for both axes: away from the sensors */
-  HAL_GPIO_WritePin(GPIOA, X_DIR_PIN | Y_DIR_PIN, GPIO_PIN_RESET);
-  HAL_Delay(1);                                /* DIR setup time */
+	/* Phase 1 direction for both axes: away from the sensors */
+	HAL_GPIO_WritePin(GPIOA, X_DIR_PIN | Y_DIR_PIN, GPIO_PIN_RESET);
+	HAL_Delay(1);                                /* DIR setup time */
 
-  while (x.phase != HOME_DONE || y.phase != HOME_DONE)
-  {
-    uint16_t mask = 0;
-    if (home_axis_update(&x)) mask |= x.pul_pin;
-    if (home_axis_update(&y)) mask |= y.pul_pin;
+	while (x.phase != HOME_DONE || y.phase != HOME_DONE)
+	{
+		uint16_t mask = 0;
+		if (home_axis_update(&x)) mask |= x.pul_pin;
+		if (home_axis_update(&y)) mask |= y.pul_pin;
 
-    if (mask)
-      HAL_GPIO_WritePin(GPIOA, mask, GPIO_PIN_SET);   /* rising edge(s) */
+		if (mask)
+			HAL_GPIO_WritePin(GPIOA, mask, GPIO_PIN_SET);   /* rising edge(s) */
 
-    delay_microseconds(800);
-    HAL_GPIO_WritePin(GPIOA, X_PUL_PIN | Y_PUL_PIN, GPIO_PIN_RESET);
-    delay_microseconds(800);
-  }
+		delay_microseconds(800);
+		HAL_GPIO_WritePin(GPIOA, X_PUL_PIN | Y_PUL_PIN, GPIO_PIN_RESET);
+		delay_microseconds(800);
+	}
 
-  x_pos = 0;
-  y_pos = 0;
+	x_pos = 0;
+	y_pos = 0;
+}
+
+/**
+  * Set a timer so it fires `freq` times per second.
+  * With the normal 6 MHz tick, TIM1 (16-bit ARR) can't go slower than ~91.6 Hz.
+  * If a slower speed is needed, the tick itself is slowed down by a whole-number factor.
+  */
+static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr)
+{
+	/* Slowest rate this timer can do with the 6 MHz tick (TIM1: ~91.6 Hz, TIM2: ~0.0014 Hz) */
+	float min_freq = (float)TICK_FREQ / ((float)max_arr + 1.0f);
+
+	uint32_t slow = 1;
+	if (freq < min_freq)
+		slow = (uint32_t)ceilf(min_freq / freq);   /* how many times slower the tick must be */
+
+	float tick_freq = (float)TICK_FREQ / slow;
+
+	__HAL_TIM_SET_PRESCALER(htim, 12U * slow - 1);
+	__HAL_TIM_SET_AUTORELOAD(htim, (uint32_t)lroundf(tick_freq / freq) - 1);
+	htim->Instance->EGR = TIM_EGR_UG;            /* apply the new prescaler now and restart the count at 0 */
 }
 
 /**
@@ -569,49 +599,57 @@ static void initialize_motors(void)
   */
 static void oct_start_segment(int32_t stage)
 {
-    int32_t dx = oct_x[stage + 1] - oct_x[stage];
-    int32_t dy = oct_y[stage + 1] - oct_y[stage];
+	int32_t dx = oct_x[stage + 1] - oct_x[stage];
+	int32_t dy = oct_y[stage + 1] - oct_y[stage];
 
-    HAL_GPIO_WritePin(GPIOA, X_DIR_PIN, (dx >= 0) ? GPIO_PIN_RESET : GPIO_PIN_SET);
-  	HAL_GPIO_WritePin(GPIOA, Y_DIR_PIN, (dy >= 0) ? GPIO_PIN_RESET : GPIO_PIN_SET);
+	HAL_GPIO_WritePin(GPIOA, X_DIR_PIN, (dx >= 0) ? GPIO_PIN_RESET : GPIO_PIN_SET);
+	HAL_GPIO_WritePin(GPIOA, Y_DIR_PIN, (dy >= 0) ? GPIO_PIN_RESET : GPIO_PIN_SET);
 
-  	uint32_t adx = (uint32_t)abs(dx);
-    uint32_t ady = (uint32_t)abs(dy);
+	uint32_t adx = (uint32_t)abs(dx);
+	uint32_t ady = (uint32_t)abs(dy);
 
-    /* Base rates. If only one axis moves, these are already correct
-       (the idle axis's ARR is never loaded). */
-    uint32_t tim1_arr = MAX_Y - 1;
-    uint32_t tim2_arr = MAX_X - 1;
+	/* Step 1: each motor's frequency (Hz), same ratio logic as before */
+	float x_freq = X_BASE_FREQ;
+	float y_freq = Y_BASE_FREQ;
 
-    if (adx > 0 && ady > 0)
-    {
-      float dy_dx_ratio = ((float)ady / (float)adx) / (MAX_XY_RATIO);
+	if (adx > 0 && ady > 0)
+	{
+		float dy_dx_ratio = ((float)ady / (float)adx) / (MAX_XY_RATIO);
 
-      if (dy_dx_ratio > 1.0f)
-        tim2_arr = (uint32_t)lroundf(MAX_X / dy_dx_ratio) - 1;
-      else
-        tim1_arr = (uint32_t)lroundf(MAX_Y * dy_dx_ratio) - 1;
-    }
+		if (dy_dx_ratio > 1.0f)
+			y_freq = Y_BASE_FREQ * dy_dx_ratio;   /* Y speeds up */
+		else
+			x_freq = X_BASE_FREQ / dy_dx_ratio;   /* X speeds up */
+	}
 
-    oct_x_steps_left = adx;
-    oct_y_steps_left = ady;
+	/* Steps 2-3: how far over its limit is each moving motor? Slow both by the worst one. */
+	float over = 1.0f;
+	if (adx > 0) over = MAX(over, x_freq / X_MAX_FREQ);
+	if (ady > 0) over = MAX(over, y_freq / Y_MAX_FREQ);
 
-    if (oct_x_steps_left > 0)
-    {
-      oct_x_finished_stage = false;
-      __HAL_TIM_SET_AUTORELOAD(&htim1, tim1_arr);
-    }
+	x_freq /= over;
+	y_freq /= over;
 
-    if (oct_y_steps_left > 0)
-    {
-      oct_y_finished_stage = false;
-      __HAL_TIM_SET_AUTORELOAD(&htim2, tim2_arr);
-    }
+	/* Step 4: load the timers */
+	oct_x_steps_left = adx;
+	oct_y_steps_left = ady;
 
-    HAL_Delay(500);
+	if (adx > 0)
+	{
+		oct_x_finished_stage = false;
+		timer_set_freq(&htim1, x_freq, 0xFFFFU);       /* TIM1: 16-bit ARR */
+	}
 
-    if (!oct_x_finished_stage) HAL_TIM_PWM_Start_IT(&htim1, TIM_CHANNEL_1);
-    if (!oct_y_finished_stage) HAL_TIM_PWM_Start_IT(&htim2, TIM_CHANNEL_1);
+	if (ady > 0)
+	{
+		oct_y_finished_stage = false;
+		timer_set_freq(&htim2, y_freq, 0xFFFFFFFFU);   /* TIM2: 32-bit ARR */
+	}
+
+	HAL_Delay(500);
+
+	if (!oct_x_finished_stage) HAL_TIM_PWM_Start_IT(&htim1, TIM_CHANNEL_1);
+	if (!oct_y_finished_stage) HAL_TIM_PWM_Start_IT(&htim2, TIM_CHANNEL_1);
 }
 
 /**
@@ -620,41 +658,39 @@ static void oct_start_segment(int32_t stage)
   */
 void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *htim)
 {
-  if (htim->Instance == TIM1 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
-  {
-	  HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_SET);
-	  HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_RESET);
+	if (htim->Instance == TIM1 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
+	{
+		HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_SET);
+		HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_RESET);
 
-	  if (HAL_GPIO_ReadPin(GPIOA, X_DIR_PIN) == GPIO_PIN_RESET)
-		  x_pos++;
-	  else
-		  x_pos--;
+		if (HAL_GPIO_ReadPin(GPIOA, X_DIR_PIN) == GPIO_PIN_RESET)
+			x_pos++;
+		else
+		    x_pos--;
 
-	  if (--oct_x_steps_left == 0)
-	  {
-		  oct_x_finished_stage = true;
-		  HAL_TIM_PWM_Stop_IT(&htim1, TIM_CHANNEL_1);
-		  __HAL_TIM_SET_PRESCALER(&htim1, 11);
-	  }
-  }
+		if (--oct_x_steps_left == 0)
+		{
+		    oct_x_finished_stage = true;
+		    HAL_TIM_PWM_Stop_IT(&htim1, TIM_CHANNEL_1);
+		}
+	}
 
-  if (htim->Instance == TIM2 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
-  {
-	  HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_SET);
-	  HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_RESET);
+	if (htim->Instance == TIM2 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
+	{
+		HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_SET);
+		HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_RESET);
 
-	  if (HAL_GPIO_ReadPin(GPIOA, Y_DIR_PIN) == GPIO_PIN_RESET)
-		  y_pos++;
-	  else
-		  y_pos--;
+		if (HAL_GPIO_ReadPin(GPIOA, Y_DIR_PIN) == GPIO_PIN_RESET)
+		    y_pos++;
+		else
+		    y_pos--;
 
-	  if (--oct_y_steps_left == 0)
-	  {
-		  oct_y_finished_stage = true;
-		  HAL_TIM_PWM_Stop_IT(&htim2, TIM_CHANNEL_1);
-		  __HAL_TIM_SET_PRESCALER(&htim2, 11);
-	  }
-  }
+		if (--oct_y_steps_left == 0)
+		{
+		    oct_y_finished_stage = true;
+		    HAL_TIM_PWM_Stop_IT(&htim2, TIM_CHANNEL_1);
+		}
+	}
 }
 
 /* USER CODE END 4 */
