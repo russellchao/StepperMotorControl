@@ -95,20 +95,11 @@ volatile bool y_init_phase1, y_init_phase2;
 volatile int32_t x_pos;
 volatile int32_t y_pos;
 
-/* Octagon test shape, kept in the same format as the letters (pen down the whole way).
-   Note: it starts at (801, 0), not at the home position (0, 0). */
-static const int32_t oct_x[]   = {801, 2402, 3201, 3201, 2400, 801,  0,    0,    200,  801}; // Note: The last index is the same as the first
-static const int32_t oct_y[]   = {0,   0,    2399, 4007, 6398, 6398, 4005, 2401, 2201, 0  };
-static const uint8_t oct_pen[] = {1,   1,    1,    1,    1,    1,    1,    1,    1        };
-LETTER_CHECK(oct);
-__attribute__((unused)) static const letter_t octagon = LETTER(oct);   /* set drawing = &octagon to use it */
-
-/* What to draw. Assumes the pen starts at (drawing->x[0], drawing->y[0]) after homing. */
-static const letter_t *drawing = &letter_a;
+static const letter_t *drawing = &letter_A;	/* What to draw. */
 
 volatile int32_t current_stage = 0;
-volatile bool x_finished_stage;
-volatile bool y_finished_stage;
+volatile bool x_finished_stage = true;   /* true = no move in progress */
+volatile bool y_finished_stage = true;
 bool drawing_done = false;
 
 volatile uint32_t x_steps_left = 0;
@@ -127,7 +118,10 @@ static void delay_microseconds(uint16_t us);
 static bool home_axis_update(home_axis_t *a);
 static void initialize_motors(void);
 static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr);
-static void start_segment(const letter_t *l, int32_t stage);
+static void set_pen(bool down);
+static void wait_for_move(void);
+static void start_segment(int32_t dx, int32_t dy);
+static void start_letter_segment(const letter_t *l, int32_t stage);
 
 /* USER CODE END PFP */
 
@@ -180,13 +174,17 @@ int main(void)
   initialize_motors();
   HAL_TIM_Base_Stop(&htim3);
 
-  /* Load the first segment (sets pen, TIM PSC/ARR, and DIR pins) before the timer starts ticking.
-     Assumes the pen starts at (drawing->x[0], drawing->y[0]). */
   x_finished_stage = true;
   y_finished_stage = true;
 
+  /* Move to the starting position with the pen up, and wait until both motors have arrived */
+  set_pen(false);
+  start_segment(500, 7000);
+  wait_for_move();
+
+  /* Load the first letter segment (sets pen, TIM PSC/ARR, and DIR pins) */
   current_stage = 0;
-  start_segment(drawing, current_stage);
+  start_letter_segment(drawing, current_stage);
 
   /* USER CODE END 2 */
 
@@ -209,7 +207,7 @@ int main(void)
 		  }
 		  else
 		  {
-			  start_segment(drawing, current_stage);
+			  start_letter_segment(drawing, current_stage);
 		  }
 	  }
   }
@@ -600,17 +598,47 @@ static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr
 }
 
 /**
-  * Load segment `stage` -> `stage + 1` of letter `l`: set the pen, DIR pins, exact step counts,
-  * and (possibly rounded) tick intervals. Call only while PUL pins are low.
-  * Flip the SET/RESET choice for an axis if it moves the wrong way.
+  * Lower (true) or raise (false) the pen.
+  * Call before start_segment(): its HAL_Delay gives the solenoid time to settle before the motors move.
   */
-static void start_segment(const letter_t *l, int32_t stage)
+static void set_pen(bool down)
+{
+	HAL_GPIO_WritePin(GPIOA, SOLENOID_PIN, down ? PEN_DOWN_LEVEL : PEN_UP_LEVEL);
+}
+
+/**
+  * Safety Guard: Block until the current move (if any) has finished on both axes.
+  */
+static void wait_for_move(void)
+{
+	while (!x_finished_stage || !y_finished_stage) { }
+}
+
+/**
+  * Load segment `stage` -> `stage + 1` of letter `l`: set the pen for that segment,
+  * then start the move with start_segment().
+  */
+static void start_letter_segment(const letter_t *l, int32_t stage)
 {
 	int32_t dx = l->x[stage + 1] - l->x[stage];
 	int32_t dy = l->y[stage + 1] - l->y[stage];
 
-	/* Raise or lower the pen for this segment. The HAL_Delay below gives the solenoid time to settle. */
-	HAL_GPIO_WritePin(GPIOA, SOLENOID_PIN, l->pen_down[stage] ? PEN_DOWN_LEVEL : PEN_UP_LEVEL);
+	wait_for_move();                 /* don't change the pen while the previous move is still running */
+	set_pen(l->pen_down[stage]);
+	start_segment(dx, dy);
+}
+
+/**
+  * Start a relative move of (dx, dy) steps: set DIR pins, exact step counts,
+  * and (possibly rounded) tick intervals. Does not touch the pen, so the same function
+  * works for letter strokes, spacing between letters/words, and moving to a start position.
+  * Call only while PUL pins are low. Completion is signalled by x_finished_stage / y_finished_stage.
+  * This function returns as soon as the move starts; call wait_for_move() if you need it finished.
+  */
+static void start_segment(int32_t dx, int32_t dy)
+{
+	/* Safety net: never overwrite step counts/timers while the previous move is still running */
+	wait_for_move();
 
 	HAL_GPIO_WritePin(GPIOA, X_DIR_PIN, (dx >= 0) ? GPIO_PIN_RESET : GPIO_PIN_SET);
 	HAL_GPIO_WritePin(GPIOA, Y_DIR_PIN, (dy >= 0) ? GPIO_PIN_RESET : GPIO_PIN_SET);
