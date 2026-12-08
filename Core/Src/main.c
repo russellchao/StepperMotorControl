@@ -24,6 +24,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "letters.h"
 
 /* USER CODE END Includes */
 
@@ -70,6 +71,10 @@ typedef struct {
 #define Y_OPTICAL_PIN  	GPIO_PIN_9
 #define SOLENOID_PIN   	GPIO_PIN_7
 
+/* Solenoid levels */
+#define PEN_UP_LEVEL    GPIO_PIN_RESET
+#define PEN_DOWN_LEVEL  GPIO_PIN_SET
+
 
 /* USER CODE END PD */
 
@@ -90,22 +95,24 @@ volatile bool y_init_phase1, y_init_phase2;
 volatile int32_t x_pos;
 volatile int32_t y_pos;
 
-//#define OCT_LEN 10U   /* 8 vertices + closing point (same as the first) */
-//static const int32_t oct_x[OCT_LEN] = {801, 2402, 3201, 3201, 2400, 801,  0,    0,    200,  801}; // Note: The last index is the same as the first
-//static const int32_t oct_y[OCT_LEN] = {0,   0,    2399, 4007, 6398, 6398, 4005, 2401, 2201, 0  };
+/* Octagon test shape, kept in the same format as the letters (pen down the whole way).
+   Note: it starts at (801, 0), not at the home position (0, 0). */
+static const int32_t oct_x[]   = {801, 2402, 3201, 3201, 2400, 801,  0,    0,    200,  801}; // Note: The last index is the same as the first
+static const int32_t oct_y[]   = {0,   0,    2399, 4007, 6398, 6398, 4005, 2401, 2201, 0  };
+static const uint8_t oct_pen[] = {1,   1,    1,    1,    1,    1,    1,    1,    1        };
+LETTER_CHECK(oct);
+__attribute__((unused)) static const letter_t octagon = LETTER(oct);   /* set drawing = &octagon to use it */
 
-#define OCT_LEN 3U   /* 8 vertices + closing point (same as the first) */
-static const int32_t oct_x[OCT_LEN] = {0, 2000, 0}; // Note: The last index is the same as the first
-static const int32_t oct_y[OCT_LEN] = {0, 8000, 0};
+/* What to draw. Assumes the pen starts at (drawing->x[0], drawing->y[0]) after homing. */
+static const letter_t *drawing = &letter_a;
 
-volatile int32_t oct_current_stage = 0;
-volatile bool oct_x_finished_stage;
-volatile bool oct_y_finished_stage;
+volatile int32_t current_stage = 0;
+volatile bool x_finished_stage;
+volatile bool y_finished_stage;
+bool drawing_done = false;
 
-volatile uint32_t oct_x_steps_left = 0;
-volatile uint32_t oct_y_steps_left = 0;
-volatile int32_t  oct_x_tick_count = 0;
-volatile int32_t  oct_y_tick_count = 0;
+volatile uint32_t x_steps_left = 0;
+volatile uint32_t y_steps_left = 0;
 
 /* USER CODE END PV */
 
@@ -120,7 +127,7 @@ static void delay_microseconds(uint16_t us);
 static bool home_axis_update(home_axis_t *a);
 static void initialize_motors(void);
 static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr);
-static void oct_start_segment(int32_t stage);
+static void start_segment(const letter_t *l, int32_t stage);
 
 /* USER CODE END PFP */
 
@@ -166,20 +173,20 @@ int main(void)
   /* Raise the solenoid pin and don't let the motors move on startup */
   HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_RESET);
-  HAL_GPIO_WritePin(GPIOA, SOLENOID_PIN, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, SOLENOID_PIN, PEN_UP_LEVEL);
 
   /* Move the motors to their respective starting position */
   HAL_TIM_Base_Start(&htim3);
   initialize_motors();
   HAL_TIM_Base_Stop(&htim3);
 
-  /* Load the first segment (sets TIM PSC/ARR, and DIR pins) before the timer starts ticking.
-     Assumes the pen starts at (oct_x[0], oct_y[0]). */
-  oct_x_finished_stage = true;
-  oct_y_finished_stage = true;
+  /* Load the first segment (sets pen, TIM PSC/ARR, and DIR pins) before the timer starts ticking.
+     Assumes the pen starts at (drawing->x[0], drawing->y[0]). */
+  x_finished_stage = true;
+  y_finished_stage = true;
 
-  oct_current_stage = 0;
-  oct_start_segment(oct_current_stage);
+  current_stage = 0;
+  start_segment(drawing, current_stage);
 
   /* USER CODE END 2 */
 
@@ -190,20 +197,20 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	  if (oct_x_finished_stage && oct_y_finished_stage)
+	  if (!drawing_done && x_finished_stage && y_finished_stage)
 	  {
-		  if (oct_current_stage + 1 >= (int32_t)(OCT_LEN - 1))
-		  {
-			  HAL_GPIO_TogglePin(GPIOA, SOLENOID_PIN);
-			  HAL_Delay(1000);
-			  oct_current_stage = 0;
-		  }
-	  	  else
-	  	  {
-	  		  oct_current_stage++;
-	  	  }
+		  current_stage++;
 
-		  oct_start_segment(oct_current_stage);
+		  /* There are (num_points - 1) segments: stages 0 .. num_points - 2 */
+		  if (current_stage >= (int32_t)(drawing->num_points - 1))
+		  {
+			  HAL_GPIO_WritePin(GPIOA, SOLENOID_PIN, PEN_UP_LEVEL);   /* lift the pen when finished */
+			  drawing_done = true;
+		  }
+		  else
+		  {
+			  start_segment(drawing, current_stage);
+		  }
 	  }
   }
   /* USER CODE END 3 */
@@ -593,14 +600,17 @@ static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr
 }
 
 /**
-  * Load segment `stage` -> `stage + 1`: set DIR pins, exact step counts,
+  * Load segment `stage` -> `stage + 1` of letter `l`: set the pen, DIR pins, exact step counts,
   * and (possibly rounded) tick intervals. Call only while PUL pins are low.
   * Flip the SET/RESET choice for an axis if it moves the wrong way.
   */
-static void oct_start_segment(int32_t stage)
+static void start_segment(const letter_t *l, int32_t stage)
 {
-	int32_t dx = oct_x[stage + 1] - oct_x[stage];
-	int32_t dy = oct_y[stage + 1] - oct_y[stage];
+	int32_t dx = l->x[stage + 1] - l->x[stage];
+	int32_t dy = l->y[stage + 1] - l->y[stage];
+
+	/* Raise or lower the pen for this segment. The HAL_Delay below gives the solenoid time to settle. */
+	HAL_GPIO_WritePin(GPIOA, SOLENOID_PIN, l->pen_down[stage] ? PEN_DOWN_LEVEL : PEN_UP_LEVEL);
 
 	HAL_GPIO_WritePin(GPIOA, X_DIR_PIN, (dx >= 0) ? GPIO_PIN_RESET : GPIO_PIN_SET);
 	HAL_GPIO_WritePin(GPIOA, Y_DIR_PIN, (dy >= 0) ? GPIO_PIN_RESET : GPIO_PIN_SET);
@@ -631,25 +641,25 @@ static void oct_start_segment(int32_t stage)
 	y_freq /= over;
 
 	/* Step 4: load the timers */
-	oct_x_steps_left = adx;
-	oct_y_steps_left = ady;
+	x_steps_left = adx;
+	y_steps_left = ady;
 
 	if (adx > 0)
 	{
-		oct_x_finished_stage = false;
+		x_finished_stage = false;
 		timer_set_freq(&htim1, x_freq, 0xFFFFU);       /* TIM1: 16-bit ARR */
 	}
 
 	if (ady > 0)
 	{
-		oct_y_finished_stage = false;
+		y_finished_stage = false;
 		timer_set_freq(&htim2, y_freq, 0xFFFFFFFFU);   /* TIM2: 32-bit ARR */
 	}
 
 	HAL_Delay(500);
 
-	if (!oct_x_finished_stage) HAL_TIM_PWM_Start_IT(&htim1, TIM_CHANNEL_1);
-	if (!oct_y_finished_stage) HAL_TIM_PWM_Start_IT(&htim2, TIM_CHANNEL_1);
+	if (!x_finished_stage) HAL_TIM_PWM_Start_IT(&htim1, TIM_CHANNEL_1);
+	if (!y_finished_stage) HAL_TIM_PWM_Start_IT(&htim2, TIM_CHANNEL_1);
 }
 
 /**
@@ -668,9 +678,9 @@ void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *htim)
 		else
 		    x_pos--;
 
-		if (--oct_x_steps_left == 0)
+		if (--x_steps_left == 0)
 		{
-		    oct_x_finished_stage = true;
+		    x_finished_stage = true;
 		    HAL_TIM_PWM_Stop_IT(&htim1, TIM_CHANNEL_1);
 		}
 	}
@@ -685,9 +695,9 @@ void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *htim)
 		else
 		    y_pos--;
 
-		if (--oct_y_steps_left == 0)
+		if (--y_steps_left == 0)
 		{
-		    oct_y_finished_stage = true;
+		    y_finished_stage = true;
 		    HAL_TIM_PWM_Stop_IT(&htim2, TIM_CHANNEL_1);
 		}
 	}
