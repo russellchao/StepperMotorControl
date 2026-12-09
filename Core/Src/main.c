@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <math.h>
+#include <ctype.h>
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -95,12 +96,8 @@ volatile bool y_init_phase1, y_init_phase2;
 volatile int32_t x_pos;
 volatile int32_t y_pos;
 
-static const letter_t *drawing = &letter_A;	/* What to draw. */
-
-volatile int32_t current_stage = 0;
 volatile bool x_finished_stage = true;   /* true = no move in progress */
 volatile bool y_finished_stage = true;
-bool drawing_done = false;
 
 volatile uint32_t x_steps_left = 0;
 volatile uint32_t y_steps_left = 0;
@@ -121,7 +118,9 @@ static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr
 static void set_pen(bool down);
 static void wait_for_move(void);
 static void start_segment(int32_t dx, int32_t dy);
-static void start_letter_segment(const letter_t *l, int32_t stage);
+static void write_word(char *str);
+static void write_space(void);
+static void write_letter(char c);
 
 /* USER CODE END PFP */
 
@@ -179,12 +178,11 @@ int main(void)
 
   /* Move to the starting position with the pen up, and wait until both motors have arrived */
   set_pen(false);
-  start_segment(500, 7000);
+  start_segment(500, 2000);
   wait_for_move();
 
-  /* Load the first letter segment (sets pen, TIM PSC/ARR, and DIR pins) */
-  current_stage = 0;
-  start_letter_segment(drawing, current_stage);
+  write_word("Hi");
+  write_space();
 
   /* USER CODE END 2 */
 
@@ -195,21 +193,11 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	  if (!drawing_done && x_finished_stage && y_finished_stage)
-	  {
-		  current_stage++;
-
-		  /* There are (num_points - 1) segments: stages 0 .. num_points - 2 */
-		  if (current_stage >= (int32_t)(drawing->num_points - 1))
-		  {
-			  HAL_GPIO_WritePin(GPIOA, SOLENOID_PIN, PEN_UP_LEVEL);   /* lift the pen when finished */
-			  drawing_done = true;
-		  }
-		  else
-		  {
-			  start_letter_segment(drawing, current_stage);
-		  }
-	  }
+	  /* Each write_letter() call draws one character and returns with the pen up at the
+	     start of the next letter (900 steps to the right). For example:
+	       write_letter('h');
+	       write_letter('i');
+	  */
   }
   /* USER CODE END 3 */
 }
@@ -614,18 +602,50 @@ static void wait_for_move(void)
 	while (!x_finished_stage || !y_finished_stage) { }
 }
 
-/**
-  * Load segment `stage` -> `stage + 1` of letter `l`: set the pen for that segment,
-  * then start the move with start_segment().
-  */
-static void start_letter_segment(const letter_t *l, int32_t stage)
+static void write_word(char *str)
 {
-	int32_t dx = l->x[stage + 1] - l->x[stage];
-	int32_t dy = l->y[stage + 1] - l->y[stage];
+	char *ptr = str;
+	while (*ptr != '\0') {
+		write_letter(*ptr);
+		ptr++;
+	}
+}
 
-	wait_for_move();                 /* don't change the pen while the previous move is still running */
-	set_pen(l->pen_down[stage]);
-	start_segment(dx, dy);
+static void write_space(void)
+{
+	write_letter(' ');
+}
+
+/**
+  * Draw one character, starting from the current pen position, and return once it is finished.
+  * Afterwards the pen is up at the start of the next letter (LETTER_ADVANCE steps to the right).
+  * Characters without a letter shape (e.g. a space) just move LETTER_ADVANCE with the pen up.
+  */
+static void write_letter(char c)
+{
+	const letter_t *l = letter_for_char((char)tolower((unsigned char)c));
+
+	if (l == NULL)
+	{
+		set_pen(false);
+		start_segment(LETTER_ADVANCE, 0);
+		wait_for_move();
+		return;
+	}
+
+	/* There are (num_points - 1) segments: stage i goes from point i to point i + 1 */
+	for (uint32_t stage = 0; stage + 1 < l->num_points; stage++)
+	{
+		int32_t dx = l->x[stage + 1] - l->x[stage];
+		int32_t dy = l->y[stage + 1] - l->y[stage];
+
+		wait_for_move();                 /* don't change the pen while the previous move is still running */
+		set_pen(l->pen_down[stage]);
+		start_segment(dx, dy);
+	}
+
+	wait_for_move();                     /* let the last segment finish */
+	set_pen(false);
 }
 
 /**
