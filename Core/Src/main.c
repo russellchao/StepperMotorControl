@@ -178,11 +178,11 @@ int main(void)
 
   /* Move to the starting position with the pen up, and wait until both motors have arrived */
   set_pen(false);
-//  start_segment(500, 2000);
-//  wait_for_move();
-//
-//  write_word("Hi");
-//  write_space();
+  start_segment(500, 2000);
+  wait_for_move();
+
+  write_word("Hi");
+  write_space();
 
   /* USER CODE END 2 */
 
@@ -198,10 +198,6 @@ int main(void)
 	       write_letter('h');
 	       write_letter('i');
 	  */
-
-	/* Test min and max X and Y limits */
-	  start_segment(4100, 9600);
-	  start_segment(-4100, -9600);
   }
   /* USER CODE END 3 */
 }
