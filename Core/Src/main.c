@@ -178,11 +178,11 @@ int main(void)
 
   /* Move to the starting position with the pen up, and wait until both motors have arrived */
   set_pen(false);
-  start_segment(500, 2000);
-  wait_for_move();
-
-  write_word("Hi");
-  write_space();
+//  start_segment(500, 2000);
+//  wait_for_move();
+//
+//  write_word("Hi");
+//  write_space();
 
   /* USER CODE END 2 */
 
@@ -194,10 +194,14 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 	  /* Each write_letter() call draws one character and returns with the pen up at the
-	     start of the next letter (900 steps to the right). For example:
+	     start of the next letter (450 steps to the right). For example:
 	       write_letter('h');
 	       write_letter('i');
 	  */
+
+	/* Test min and max X and Y limits */
+	  start_segment(4100, 9600);
+	  start_segment(-4100, -9600);
   }
   /* USER CODE END 3 */
 }
@@ -595,7 +599,7 @@ static void set_pen(bool down)
 }
 
 /**
-  * Safety Guard: Block until the current move (if any) has finished on both axes.
+  * Safety net: Block until the current move (if any) has finished on both axes.
   */
 static void wait_for_move(void)
 {
@@ -718,10 +722,21 @@ void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *htim)
 {
 	if (htim->Instance == TIM1 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
 	{
+		bool x_forward = (HAL_GPIO_ReadPin(GPIOA, X_DIR_PIN) == GPIO_PIN_RESET);
+
+		/* Travel limits: refuse to step past MAX_X or below 0. Stop only the X timer, same as when its steps run out. */
+		if ((x_forward && x_pos >= (int32_t)MAX_X) || (!x_forward && x_pos <= 0))
+		{
+			x_steps_left = 0;
+			x_finished_stage = true;
+			HAL_TIM_PWM_Stop_IT(&htim1, TIM_CHANNEL_1);
+			return;
+		}
+
 		HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_SET);
 		HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_RESET);
 
-		if (HAL_GPIO_ReadPin(GPIOA, X_DIR_PIN) == GPIO_PIN_RESET)
+		if (x_forward)
 			x_pos++;
 		else
 		    x_pos--;
@@ -735,10 +750,21 @@ void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *htim)
 
 	if (htim->Instance == TIM2 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
 	{
+		bool y_forward = (HAL_GPIO_ReadPin(GPIOA, Y_DIR_PIN) == GPIO_PIN_RESET);
+
+		/* Travel limits: refuse to step past MAX_Y or below 0. Stop only the Y timer, same as when its steps run out. */
+		if ((y_forward && y_pos >= (int32_t)MAX_Y) || (!y_forward && y_pos <= 0))
+		{
+			y_steps_left = 0;
+			y_finished_stage = true;
+			HAL_TIM_PWM_Stop_IT(&htim2, TIM_CHANNEL_1);
+			return;
+		}
+
 		HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_SET);
 		HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_RESET);
 
-		if (HAL_GPIO_ReadPin(GPIOA, Y_DIR_PIN) == GPIO_PIN_RESET)
+		if (y_forward)
 		    y_pos++;
 		else
 		    y_pos--;
