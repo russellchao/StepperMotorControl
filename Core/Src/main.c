@@ -178,10 +178,10 @@ int main(void)
 
   /* Move to the starting position with the pen up, and wait until both motors have arrived */
   set_pen(false);
-  start_segment(500, 2000);
+  start_segment(500, 5000);
   wait_for_move();
 
-  write_word("Hi");
+  write_word("Hi World");
   write_space();
 
   /* USER CODE END 2 */
@@ -704,7 +704,7 @@ static void start_segment(int32_t dx, int32_t dy)
 		timer_set_freq(&htim2, y_freq, 0xFFFFFFFFU);   /* TIM2: 32-bit ARR */
 	}
 
-	HAL_Delay(500);
+	HAL_Delay(50);
 
 	if (!x_finished_stage) HAL_TIM_PWM_Start_IT(&htim1, TIM_CHANNEL_1);
 	if (!y_finished_stage) HAL_TIM_PWM_Start_IT(&htim2, TIM_CHANNEL_1);
