@@ -72,6 +72,10 @@ typedef struct {
 #define Y_OPTICAL_PIN  	GPIO_PIN_9
 #define SOLENOID_PIN   	GPIO_PIN_7
 
+/* X and Y motor directions */
+#define POS_DIR			GPIO_PIN_RESET
+#define NEG_DIR			GPIO_PIN_SET
+
 /* Solenoid levels */
 #define PEN_UP_LEVEL    GPIO_PIN_RESET
 #define PEN_DOWN_LEVEL  GPIO_PIN_SET
@@ -490,7 +494,7 @@ static bool home_axis_update(home_axis_t *a)
 	  if (a->count < a->backoff_steps) { a->count++; return true; }
 	  a->phase = HOME_SEEK;
 	  a->count = 0;
-	  HAL_GPIO_WritePin(GPIOA, a->dir_pin, GPIO_PIN_SET);    /* toward the sensor */
+	  HAL_GPIO_WritePin(GPIOA, a->dir_pin, NEG_DIR);    /* toward the sensor */
 	  return false;                            /* skip a cycle = DIR setup time */
 
 	case HOME_SEEK:
@@ -537,7 +541,7 @@ static void initialize_motors(void)
 	HAL_TIM_Base_Start(&htim3);
 
 	/* Phase 1 direction for both axes: away from the sensors */
-	HAL_GPIO_WritePin(GPIOA, X_DIR_PIN | Y_DIR_PIN, GPIO_PIN_RESET);
+	HAL_GPIO_WritePin(GPIOA, X_DIR_PIN | Y_DIR_PIN, POS_DIR);
 	HAL_Delay(1);                                /* DIR setup time */
 
 	while (x.phase != HOME_DONE || y.phase != HOME_DONE)
@@ -659,8 +663,8 @@ static void start_segment(int32_t dx, int32_t dy)
 	/* Safety net: never overwrite step counts/timers while the previous move is still running */
 	wait_for_move();
 
-	HAL_GPIO_WritePin(GPIOA, X_DIR_PIN, (dx >= 0) ? GPIO_PIN_RESET : GPIO_PIN_SET);
-	HAL_GPIO_WritePin(GPIOA, Y_DIR_PIN, (dy >= 0) ? GPIO_PIN_RESET : GPIO_PIN_SET);
+	HAL_GPIO_WritePin(GPIOA, X_DIR_PIN, (dx >= 0) ? POS_DIR : NEG_DIR);
+	HAL_GPIO_WritePin(GPIOA, Y_DIR_PIN, (dy >= 0) ? POS_DIR : NEG_DIR);
 
 	uint32_t adx = (uint32_t)abs(dx);
 	uint32_t ady = (uint32_t)abs(dy);
@@ -717,7 +721,7 @@ void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *htim)
 {
 	if (htim->Instance == TIM1 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
 	{
-		bool x_forward = (HAL_GPIO_ReadPin(GPIOA, X_DIR_PIN) == GPIO_PIN_RESET);
+		bool x_forward = (HAL_GPIO_ReadPin(GPIOA, X_DIR_PIN) == POS_DIR);
 
 		/* Travel limits: refuse to step past MAX_X or below 0. Stop only the X timer, same as when its steps run out. */
 		if ((x_forward && x_pos >= (int32_t)MAX_X) || (!x_forward && x_pos <= 0))
@@ -745,7 +749,7 @@ void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *htim)
 
 	if (htim->Instance == TIM2 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
 	{
-		bool y_forward = (HAL_GPIO_ReadPin(GPIOA, Y_DIR_PIN) == GPIO_PIN_RESET);
+		bool y_forward = (HAL_GPIO_ReadPin(GPIOA, Y_DIR_PIN) == POS_DIR);
 
 		/* Travel limits: refuse to step past MAX_Y or below 0. Stop only the Y timer, same as when its steps run out. */
 		if ((y_forward && y_pos >= (int32_t)MAX_Y) || (!y_forward && y_pos <= 0))
