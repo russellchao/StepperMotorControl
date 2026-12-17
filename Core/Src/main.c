@@ -465,8 +465,8 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PA8 PA9 */
-  GPIO_InitStruct.Pin = GPIO_PIN_8|GPIO_PIN_9;
+  /*Configure GPIO pins : PA3 PA8 PA9 */
+  GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_8|GPIO_PIN_9;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
@@ -511,15 +511,12 @@ static bool home_axis_update(home_axis_t *a)
 	  {
 		a->phase = HOME_OFFSET;
 		a->count = 0;
-
-		// During offsetting, the X motor moves in the +X direction while the Y motor moves in the -Y direction
-		if (a->dir_pin == X_DIR_PIN)
-			HAL_GPIO_WritePin(GPIOA, a->dir_pin, GPIO_PIN_RESET); /* away from the sensor */
-
 		return false;
 	  }
+
 	  if (++a->count > HOME_MAX_STEPS)
 		Error_Handler();                       /* sensor never tripped */
+
 	  return true;
 
 	case HOME_OFFSET:
@@ -538,7 +535,7 @@ static bool home_axis_update(home_axis_t *a)
 static void initialize_motors(void)
 {
 	home_axis_t x = { X_PUL_PIN, X_DIR_PIN, X_OPTICAL_PIN,
-                    2000U, 20U, HOME_BACKOFF, 0 };
+                    2000U, 0U, HOME_BACKOFF, 0 };
 	home_axis_t y = { Y_PUL_PIN, Y_DIR_PIN, Y_OPTICAL_PIN,
                     4000U, 2200U, HOME_BACKOFF, 0 };
 
