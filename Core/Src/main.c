@@ -163,18 +163,8 @@ int main(void)
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
 
-  /* Raise the solenoid pin and don't let the motors move on startup */
-  HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_RESET);
-  HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_RESET);
-  HAL_GPIO_WritePin(GPIOA, SOLENOID_PIN, PEN_UP_LEVEL);
-
   /* Move the motors to their respective starting position */
-  HAL_TIM_Base_Start(&htim3);
   initialize_motors();
-  HAL_TIM_Base_Stop(&htim3);
-
-  x_finished_stage = true;
-  y_finished_stage = true;
 
   /* Move to the starting position with the pen up, and wait until both motors have arrived */
   set_pen(false);
@@ -539,6 +529,13 @@ static void initialize_motors(void)
 	home_axis_t y = { Y_PUL_PIN, Y_DIR_PIN, Y_OPTICAL_PIN,
                     4000U, 2200U, HOME_BACKOFF, 0 };
 
+	/* Raise the solenoid pin and don't let the motors move on startup */
+	HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_RESET);
+	HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_RESET);
+	HAL_GPIO_WritePin(GPIOA, SOLENOID_PIN, PEN_UP_LEVEL);
+
+	HAL_TIM_Base_Start(&htim3);
+
 	/* Phase 1 direction for both axes: away from the sensors */
 	HAL_GPIO_WritePin(GPIOA, X_DIR_PIN | Y_DIR_PIN, GPIO_PIN_RESET);
 	HAL_Delay(1);                                /* DIR setup time */
@@ -557,8 +554,13 @@ static void initialize_motors(void)
 		delay_microseconds(800);
 	}
 
+	HAL_TIM_Base_Stop(&htim3);
+
 	x_pos = 0;
 	y_pos = 0;
+
+	x_finished_stage = true;
+	y_finished_stage = true;
 }
 
 /**
