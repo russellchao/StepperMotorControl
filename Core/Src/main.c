@@ -61,7 +61,13 @@ typedef struct {
 
 #define MAX_X 		 4000U
 #define MAX_Y 		 9500U
-#define MAX_XY_RATIO (float)MAX_Y / (float)MAX_X  /* Cast #defines to float since two #defines as ints perform int division */
+#define MAX_XY_RATIO ((float)MAX_Y / (float)MAX_X)  /* Cast #defines to float since two #defines as ints perform int division */
+
+/* Circles and arcs */
+#define PI_F            3.14159265f
+#define ARC_MAX_ERROR   1.0f       /* how far (in X steps) a straight chord may stray from the true arc */
+#define ARC_MIN_SEGS    12U        /* segments per full circle, at least (keeps tiny circles round-ish) */
+#define ARC_MAX_SEGS    360U       /* segments per full circle, at most (each segment costs a 50 ms pause) */
 
 /* GPIO Pins */
 #define X_PUL_PIN 	  	GPIO_PIN_0
@@ -125,6 +131,9 @@ static void start_segment(int32_t dx, int32_t dy);
 static void write_word(char *str);
 static void write_space(void);
 static void write_letter(char c);
+static void arc_point(int32_t cx, int32_t cy, float radius, float angle, int32_t *x, int32_t *y);
+static bool draw_arc(int32_t cx, int32_t cy, float radius, float start_deg, float sweep_deg);
+static bool draw_circle(int32_t cx, int32_t cy, float radius);
 
 /* USER CODE END PFP */
 
@@ -175,8 +184,12 @@ int main(void)
   start_segment(500, 5000);
   wait_for_move();
 
-  write_word("Hi World");
+  write_word("Hi");
   write_space();
+
+  /* Draw a circle and half circle */
+  draw_circle(3000, 6000, 800);
+  draw_arc(1000, 7000, 800, 0.0f, 180.0f);
 
   /* USER CODE END 2 */
 
@@ -617,6 +630,89 @@ static void write_word(char *str)
 static void write_space(void)
 {
 	write_letter(' ');
+}
+
+/**
+  * Absolute step position of the point at `angle` (radians) on a circle around (cx, cy).
+  * `radius` is in X steps. One X step covers the same distance as MAX_XY_RATIO (2.375) Y steps,
+  * so the Y offset is stretched by that ratio to make the circle round on paper instead of an ellipse.
+  */
+static void arc_point(int32_t cx, int32_t cy, float radius, float angle, int32_t *x, int32_t *y)
+{
+	*x = cx + (int32_t)lroundf(radius * cosf(angle));
+	*y = cy + (int32_t)lroundf(radius * MAX_XY_RATIO * sinf(angle));
+}
+
+/**
+  * Draw an arc around the centre (cx, cy), given in absolute steps (same units as x_pos / y_pos).
+  *   radius:    in X steps (the Y axis is scaled by MAX_XY_RATIO automatically)
+  *   start_deg: where the arc begins. 0 = +X, 90 = +Y
+  *   sweep_deg: how far to go. Positive = counter-clockwise (+X towards +Y), negative = clockwise.
+  *              360 or -360 draws a full circle.
+  * The arc is drawn as straight chords, as many as needed to keep each chord within
+  * ARC_MAX_ERROR X steps of the true curve. Moves there with the pen up, draws, and returns with the pen up.
+  * Returns false (and moves nothing) if any part of the arc would leave the 0..MAX_X / 0..MAX_Y travel area.
+  */
+static bool draw_arc(int32_t cx, int32_t cy, float radius, float start_deg, float sweep_deg)
+{
+	if (radius <= 0.0f || sweep_deg == 0.0f)
+		return false;
+
+	float start = start_deg * (PI_F / 180.0f);
+	float sweep = sweep_deg * (PI_F / 180.0f);
+	float turns = fabsf(sweep) / (2.0f * PI_F);      /* fraction of a full circle */
+
+	/* A chord spanning angle a strays radius * (1 - cos(a / 2)) from the arc at its middle.
+	   Solve for the largest a that keeps that within ARC_MAX_ERROR. */
+	float seg_angle = 2.0f * PI_F / (float)ARC_MIN_SEGS;
+	if (radius > ARC_MAX_ERROR)
+		seg_angle = 2.0f * acosf(1.0f - ARC_MAX_ERROR / radius);
+
+	uint32_t segs     = (uint32_t)ceilf(fabsf(sweep) / seg_angle);
+	uint32_t min_segs = (uint32_t)ceilf(turns * (float)ARC_MIN_SEGS);
+	uint32_t max_segs = (uint32_t)ceilf(turns * (float)ARC_MAX_SEGS);
+	if (segs < min_segs) segs = min_segs;
+	if (segs > max_segs) segs = max_segs;
+	if (segs == 0)       segs = 1;
+
+	/* Check every corner before moving, so a too-big arc isn't half drawn and then cut off by the travel limits */
+	int32_t x, y;
+	for (uint32_t i = 0; i <= segs; i++)
+	{
+		arc_point(cx, cy, radius, start + sweep * (float)i / (float)segs, &x, &y);
+		if (x < 0 || x > (int32_t)MAX_X || y < 0 || y > (int32_t)MAX_Y)
+			return false;
+	}
+
+	/* Travel to the start of the arc with the pen up */
+	arc_point(cx, cy, radius, start, &x, &y);
+	wait_for_move();
+	set_pen(false);
+	start_segment(x - x_pos, y - y_pos);
+
+	/* Each corner is computed as an absolute position and the move is measured from where the motors
+	   actually are, so rounding to whole steps never builds up and a full circle closes on itself. */
+	for (uint32_t i = 1; i <= segs; i++)
+	{
+		arc_point(cx, cy, radius, start + sweep * (float)i / (float)segs, &x, &y);
+
+		wait_for_move();                 /* x_pos / y_pos are only final once the previous move is done */
+		set_pen(true);
+		start_segment(x - x_pos, y - y_pos);
+	}
+
+	wait_for_move();
+	set_pen(false);
+	return true;
+}
+
+/**
+  * Draw a full circle around (cx, cy) in absolute steps, with `radius` in X steps.
+  * Returns false (and moves nothing) if the circle doesn't fit inside the travel area.
+  */
+static bool draw_circle(int32_t cx, int32_t cy, float radius)
+{
+	return draw_arc(cx, cy, radius, 0.0f, 360.0f);
 }
 
 /**
