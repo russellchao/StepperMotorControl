@@ -101,10 +101,14 @@ TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim3;
 
 /* USER CODE BEGIN PV */
-volatile bool machine_on = false;
 
+/* Interrupt flags */
 volatile bool flag_turn_on = false;
 volatile bool flag_turn_off = false;
+volatile bool flag_x_step = false;
+volatile bool flag_y_step = false;
+
+volatile bool machine_on = false;
 
 volatile bool x_init_phase1, x_init_phase2;
 volatile bool y_init_phase1, y_init_phase2;
@@ -135,6 +139,7 @@ static void initialize_motors(void);
 static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr);
 static void set_pen(bool down);
 static void wait_for_move(void);
+static void handle_motor_flags(void);
 static void stop_motion(void);
 static void start_segment(int32_t dx, int32_t dy);
 static void write_word(char *str);
@@ -200,6 +205,8 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+	  handle_motor_flags();
+
 	  /* Handle OFF before ON: if the supply dropped and came back during a drawing, both
 	     flags are set, and the machine should end up on (re-homed), not off. */
 	  if (flag_turn_off)
@@ -663,9 +670,87 @@ static void stop_motion(void)
 	y_steps_left = 0;
 	x_finished_stage = true;
 	y_finished_stage = true;
+	flag_x_step = false;
+	flag_y_step = false;
 
 	HAL_GPIO_WritePin(GPIOA, X_PUL_PIN | Y_PUL_PIN, GPIO_PIN_RESET);
 	HAL_GPIO_WritePin(GPIOA, SOLENOID_PIN, PEN_UP_LEVEL);
+}
+
+/**
+  * Handle the TIM1 / TIM2 reload flags: each one moves that motor one step.
+  * Called from the main loop and continuously while waiting for a move.
+  * Every TIM1 reload moves the X motor one step, and TIM2 moves the Y motor.
+  */
+static void handle_motor_flags(void)
+{
+	if (flag_x_step)
+	{
+		flag_x_step = false;
+
+		if (x_steps_left > 0)            /* ignore a reload that arrives after the move has ended */
+		{
+			bool x_forward = (HAL_GPIO_ReadPin(GPIOA, X_DIR_PIN) == POS_DIR);
+
+			/* Travel limits: refuse to step past MAX_X or below 0. Stop only the X timer, same as when its steps run out. */
+			if ((x_forward && x_pos >= (int32_t)MAX_X) || (!x_forward && x_pos <= 0))
+			{
+				x_steps_left = 0;
+			}
+			else
+			{
+				HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_SET);
+				HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_RESET);
+
+				if (x_forward)
+					x_pos++;
+				else
+					x_pos--;
+
+				x_steps_left--;
+			}
+
+			if (x_steps_left == 0)
+			{
+				HAL_TIM_PWM_Stop_IT(&htim1, TIM_CHANNEL_1);
+				x_finished_stage = true;
+			}
+		}
+	}
+
+	if (flag_y_step)
+	{
+		flag_y_step = false;
+
+		if (y_steps_left > 0)            /* ignore a reload that arrives after the move has ended */
+		{
+			bool y_forward = (HAL_GPIO_ReadPin(GPIOA, Y_DIR_PIN) == POS_DIR);
+
+			/* Travel limits: refuse to step past MAX_Y or below 0. Stop only the Y timer, same as when its steps run out. */
+			if ((y_forward && y_pos >= (int32_t)MAX_Y) || (!y_forward && y_pos <= 0))
+			{
+				y_steps_left = 0;
+			}
+			else
+			{
+				HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_SET);
+				HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_RESET);
+
+				if (y_forward)
+					y_pos++;
+				else
+					y_pos--;
+
+				y_steps_left--;
+			}
+
+			if (y_steps_left == 0)
+			{
+				HAL_TIM_PWM_Stop_IT(&htim2, TIM_CHANNEL_1);
+				y_finished_stage = true;
+			}
+		}
+	}
 }
 
 /**
@@ -674,8 +759,13 @@ static void stop_motion(void)
   */
 static void wait_for_move(void)
 {
-	while (!x_finished_stage || !y_finished_stage)
+	while (1)
 	{
+		handle_motor_flags();
+
+		if (x_finished_stage && y_finished_stage)
+			return;
+
 		if (flag_turn_off)
 		{
 			stop_motion();
@@ -908,65 +998,15 @@ static void run_drawings(void)
 
 /**
   * This interrupt triggers on every TIM1 and TIM2 ARR reload.
-  * Every TIM1 reload outputs a pulse to move the X motor one step, and TIM2 moves the Y motor.
+  * It only raises a flag; handle_motor_flags() does the actual step.
   */
 void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *htim)
 {
 	if (htim->Instance == TIM1 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
-	{
-		bool x_forward = (HAL_GPIO_ReadPin(GPIOA, X_DIR_PIN) == POS_DIR);
-
-		/* Travel limits: refuse to step past MAX_X or below 0. Stop only the X timer, same as when its steps run out. */
-		if ((x_forward && x_pos >= (int32_t)MAX_X) || (!x_forward && x_pos <= 0))
-		{
-			x_steps_left = 0;
-			x_finished_stage = true;
-			HAL_TIM_PWM_Stop_IT(&htim1, TIM_CHANNEL_1);
-			return;
-		}
-
-		HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_SET);
-		HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_RESET);
-
-		if (x_forward)
-			x_pos++;
-		else
-		    x_pos--;
-
-		if (--x_steps_left == 0)
-		{
-		    x_finished_stage = true;
-		    HAL_TIM_PWM_Stop_IT(&htim1, TIM_CHANNEL_1);
-		}
-	}
+		flag_x_step = true;
 
 	if (htim->Instance == TIM2 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
-	{
-		bool y_forward = (HAL_GPIO_ReadPin(GPIOA, Y_DIR_PIN) == POS_DIR);
-
-		/* Travel limits: refuse to step past MAX_Y or below 0. Stop only the Y timer, same as when its steps run out. */
-		if ((y_forward && y_pos >= (int32_t)MAX_Y) || (!y_forward && y_pos <= 0))
-		{
-			y_steps_left = 0;
-			y_finished_stage = true;
-			HAL_TIM_PWM_Stop_IT(&htim2, TIM_CHANNEL_1);
-			return;
-		}
-
-		HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_SET);
-		HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_RESET);
-
-		if (y_forward)
-		    y_pos++;
-		else
-		    y_pos--;
-
-		if (--y_steps_left == 0)
-		{
-		    y_finished_stage = true;
-		    HAL_TIM_PWM_Stop_IT(&htim2, TIM_CHANNEL_1);
-		}
-	}
+		flag_y_step = true;
 }
 
 /*
