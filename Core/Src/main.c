@@ -70,6 +70,7 @@ typedef struct {
 #define ARC_MAX_SEGS    360U       /* segments per full circle, at most (each segment costs a 50 ms pause) */
 
 /* GPIO Pins */
+#define POWER_PIN		GPIO_PIN_4
 #define X_PUL_PIN 	  	GPIO_PIN_0
 #define Y_PUL_PIN 	  	GPIO_PIN_1
 #define X_DIR_PIN 	  	GPIO_PIN_5
@@ -100,6 +101,11 @@ TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim3;
 
 /* USER CODE BEGIN PV */
+volatile bool machine_on = false;
+
+volatile bool flag_turn_on = false;
+volatile bool flag_turn_off = false;
+
 volatile bool x_init_phase1, x_init_phase2;
 volatile bool y_init_phase1, y_init_phase2;
 
@@ -111,6 +117,8 @@ volatile bool y_finished_stage = true;
 
 volatile uint32_t x_steps_left = 0;
 volatile uint32_t y_steps_left = 0;
+
+volatile bool drawings_finished; /* temporary variable until I start accepting UART input */
 
 /* USER CODE END PV */
 
@@ -127,6 +135,7 @@ static void initialize_motors(void);
 static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr);
 static void set_pen(bool down);
 static void wait_for_move(void);
+static void stop_motion(void);
 static void start_segment(int32_t dx, int32_t dy);
 static void write_word(char *str);
 static void write_space(void);
@@ -134,6 +143,7 @@ static void write_letter(char c);
 static void arc_point(int32_t cx, int32_t cy, float radius, float angle, int32_t *x, int32_t *y);
 static bool draw_arc(int32_t cx, int32_t cy, float radius, float start_deg, float sweep_deg);
 static bool draw_circle(int32_t cx, int32_t cy, float radius);
+static void run_drawings(void); /* Temporary Function */
 
 /* USER CODE END PFP */
 
@@ -176,20 +186,10 @@ int main(void)
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
 
-  /* Move the motors to their respective starting position */
-  initialize_motors();
-
-  /* Move to the starting position with the pen up, and wait until both motors have arrived */
-  set_pen(false);
-  start_segment(500, 5000);
-  wait_for_move();
-
-  write_word("Hi");
-  write_space();
-
-  /* Draw a circle and half circle */
-  draw_circle(3000, 6000, 800);
-  draw_arc(1000, 7000, 800, 0.0f, 180.0f);
+  /* If the supply was already on when the program was re-ran, there is no rising edge to catch,
+     so start up as if one had just arrived. */
+  if (HAL_GPIO_ReadPin(GPIOA, POWER_PIN) == GPIO_PIN_SET)
+	  flag_turn_on = true;
 
   /* USER CODE END 2 */
 
@@ -200,11 +200,35 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	  /* Each write_letter() call draws one character and returns with the pen up at the
-	     start of the next letter (450 steps to the right). For example:
-	       write_letter('h');
-	       write_letter('i');
-	  */
+	  /* Handle OFF before ON: if the supply dropped and came back during a drawing, both
+	     flags are set, and the machine should end up on (re-homed), not off. */
+	  if (flag_turn_off)
+	  {
+		  flag_turn_off = false;
+		  machine_on = false;
+	  }
+
+	  if (flag_turn_on)
+	  {
+		  flag_turn_on = false;
+		  initialize_motors();
+		  machine_on = !flag_turn_off;  /* homing is aborted if the supply went off again */
+		  drawings_finished = false; /* temporary variable until I start accepting UART input */
+	  }
+
+	   if (machine_on)
+	   {
+		   if (!drawings_finished)
+		   {
+			   run_drawings();
+		   	   drawings_finished = true;
+		   }
+
+		   /* FUTURE GOAL:
+		    * accept UART input as long as machine_on is true
+		    */
+	   }
+
   }
   /* USER CODE END 3 */
 }
@@ -472,11 +496,21 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PA3 PA8 PA9 */
-  GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_8|GPIO_PIN_9;
+  /*Configure GPIO pin : PA4 */
+  GPIO_InitStruct.Pin = GPIO_PIN_4;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING_FALLING;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : PA8 PA9 */
+  GPIO_InitStruct.Pin = GPIO_PIN_8|GPIO_PIN_9;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /* EXTI interrupt init*/
+  HAL_NVIC_SetPriority(EXTI4_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(EXTI4_IRQn);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -559,6 +593,9 @@ static void initialize_motors(void)
 
 	while (x.phase != HOME_DONE || y.phase != HOME_DONE)
 	{
+		if (flag_turn_off)          /* supply went off: abandon homing, re-home on the next turn-on */
+			break;
+
 		uint16_t mask = 0;
 		if (home_axis_update(&x)) mask |= x.pul_pin;
 		if (home_axis_update(&y)) mask |= y.pul_pin;
@@ -607,15 +644,44 @@ static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr
   */
 static void set_pen(bool down)
 {
+	if (flag_turn_off)              /* supply is off: keep the pen up while the drawing unwinds */
+		down = false;
+
 	HAL_GPIO_WritePin(GPIOA, SOLENOID_PIN, down ? PEN_DOWN_LEVEL : PEN_UP_LEVEL);
 }
 
 /**
+  * Supply went off: stop both axes where they are, mark the move finished and lift the pen.
+  * Positions are no longer trusted after this; the next turn-on re-homes.
+  */
+static void stop_motion(void)
+{
+	HAL_TIM_PWM_Stop_IT(&htim1, TIM_CHANNEL_1);
+	HAL_TIM_PWM_Stop_IT(&htim2, TIM_CHANNEL_1);
+
+	x_steps_left = 0;
+	y_steps_left = 0;
+	x_finished_stage = true;
+	y_finished_stage = true;
+
+	HAL_GPIO_WritePin(GPIOA, X_PUL_PIN | Y_PUL_PIN, GPIO_PIN_RESET);
+	HAL_GPIO_WritePin(GPIOA, SOLENOID_PIN, PEN_UP_LEVEL);
+}
+
+/**
   * Safety net: Block until the current move (if any) has finished on both axes.
+  * Returns early (stopping the motors) if the supply goes off.
   */
 static void wait_for_move(void)
 {
-	while (!x_finished_stage || !y_finished_stage) { }
+	while (!x_finished_stage || !y_finished_stage)
+	{
+		if (flag_turn_off)
+		{
+			stop_motion();
+			return;
+		}
+	}
 }
 
 static void write_word(char *str)
@@ -640,7 +706,7 @@ static void write_space(void)
 static void arc_point(int32_t cx, int32_t cy, float radius, float angle, int32_t *x, int32_t *y)
 {
 	*x = cx + (int32_t)lroundf(radius * cosf(angle));
-	*y = cy + (int32_t)lroundf(radius * MAX_XY_RATIO * sinf(angle));
+	*y = cy + (int32_t)lroundf(radius * 2.533 * sinf(angle));
 }
 
 /**
@@ -759,6 +825,9 @@ static void start_segment(int32_t dx, int32_t dy)
 	/* Safety net: never overwrite step counts/timers while the previous move is still running */
 	wait_for_move();
 
+	if (flag_turn_off)              /* supply is off: don't start anything new */
+		return;
+
 	HAL_GPIO_WritePin(GPIOA, X_DIR_PIN, (dx >= 0) ? POS_DIR : NEG_DIR);
 	HAL_GPIO_WritePin(GPIOA, Y_DIR_PIN, (dy >= 0) ? POS_DIR : NEG_DIR);
 
@@ -805,8 +874,36 @@ static void start_segment(int32_t dx, int32_t dy)
 
 	HAL_Delay(50);
 
+	if (flag_turn_off)              /* supply went off during the settle delay */
+	{
+		stop_motion();
+		return;
+	}
+
 	if (!x_finished_stage) HAL_TIM_PWM_Start_IT(&htim1, TIM_CHANNEL_1);
 	if (!y_finished_stage) HAL_TIM_PWM_Start_IT(&htim2, TIM_CHANNEL_1);
+}
+
+/* Temporary function that runs all the requested drawings
+ * Will be replaced with UART input in main loop
+ */
+static void run_drawings(void)
+{
+//	/* Move to the starting position with the pen up, and wait until both motors have arrived */
+//	set_pen(false);
+//	start_segment(500, 5000);
+//	wait_for_move();
+//
+//	write_word("Hi");
+//	write_space();
+//
+//	/* Draw a circle and half circle */
+//	draw_circle(2000, 5000, 800);
+//	draw_arc(1000, 7000, 800, 0.0f, 180.0f);
+
+	draw_circle(2000, 5000, 200);
+	draw_circle(2000, 5000, 400);
+	draw_circle(2000, 5000, 800);
 }
 
 /**
@@ -870,6 +967,25 @@ void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *htim)
 		    HAL_TIM_PWM_Stop_IT(&htim2, TIM_CHANNEL_1);
 		}
 	}
+}
+
+/*
+ * This interrupt triggers whenever the machine turns on and off.
+ */
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
+    if (GPIO_Pin == POWER_PIN)
+    {
+        if (HAL_GPIO_ReadPin(GPIOA, POWER_PIN) == GPIO_PIN_SET)
+        {
+            // After rising edge (machine is now ON)
+        		flag_turn_on = true;
+        }
+        else
+        {
+            // After falling edge (machine is now OFF)
+        		flag_turn_off = true;
+        }
+    }
 }
 
 /* USER CODE END 4 */
