@@ -64,10 +64,11 @@ typedef struct {
 #define MAX_XY_RATIO ((float)MAX_Y / (float)MAX_X)  /* Cast #defines to float since two #defines as ints perform int division */
 
 /* Circles and arcs */
-#define PI_F            3.14159265f
-#define ARC_MAX_ERROR   1.0f       /* how far (in X steps) a straight chord may stray from the true arc */
-#define ARC_MIN_SEGS    12U        /* segments per full circle, at least (keeps tiny circles round-ish) */
-#define ARC_MAX_SEGS    360U       /* segments per full circle, at most (each segment costs a 50 ms pause) */
+#define PI_F          	3.14159265f
+#define ARC_MAX_ERROR 	1.0f       /* how far (in X steps) a straight chord may stray from the true arc */
+#define ARC_MIN_SEGS  	12U        /* segments per full circle, at least (keeps tiny circles round-ish) */
+#define ARC_MAX_SEGS  	360U       /* segments per full circle, at most (each segment costs a 50 ms pause) */
+#define ARC_XY_RATIO		2.533f	   /* the factor to multiply the Y steps by to account for the difference in X and Y scaling */
 
 /* GPIO Pins */
 #define POWER_PIN		GPIO_PIN_4
@@ -136,19 +137,19 @@ static void MX_TIM3_Init(void);
 static void delay_microseconds(uint16_t us);
 static bool home_axis_update(home_axis_t *a);
 static void initialize_motors(void);
-static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr);
 static void set_pen(bool down);
-static void wait_for_move(void);
-static void handle_motor_flags(void);
 static void stop_motion(void);
-static void start_segment(int32_t dx, int32_t dy);
+static void wait_for_move(void);
 static void write_word(char *str);
 static void write_space(void);
 static void write_letter(char c);
 static void arc_point(int32_t cx, int32_t cy, float radius, float angle, int32_t *x, int32_t *y);
 static bool draw_arc(int32_t cx, int32_t cy, float radius, float start_deg, float sweep_deg);
 static bool draw_circle(int32_t cx, int32_t cy, float radius);
+static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr);
+static void start_segment(int32_t dx, int32_t dy);
 static void run_drawings(void); /* Temporary Function */
+static void handle_motor_flags(void);
 
 /* USER CODE END PFP */
 
@@ -625,27 +626,6 @@ static void initialize_motors(void)
 }
 
 /**
-  * Set a timer so it fires `freq` times per second.
-  * With the normal 6 MHz tick, TIM1 (16-bit ARR) can't go slower than ~91.6 Hz.
-  * If a slower speed is needed, the tick itself is slowed down by a whole-number factor.
-  */
-static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr)
-{
-	/* Slowest rate this timer can do with the 6 MHz tick (TIM1: ~91.6 Hz, TIM2: ~0.0014 Hz) */
-	float min_freq = (float)TICK_FREQ / ((float)max_arr + 1.0f);
-
-	uint32_t slow = 1;
-	if (freq < min_freq)
-		slow = (uint32_t)ceilf(min_freq / freq);   /* how many times slower the tick must be */
-
-	float tick_freq = (float)TICK_FREQ / slow;
-
-	__HAL_TIM_SET_PRESCALER(htim, 12U * slow - 1);
-	__HAL_TIM_SET_AUTORELOAD(htim, (uint32_t)lroundf(tick_freq / freq) - 1);
-	htim->Instance->EGR = TIM_EGR_UG;            /* apply the new prescaler now and restart the count at 0 */
-}
-
-/**
   * Lower (true) or raise (false) the pen.
   * Call before start_segment(): its HAL_Delay gives the solenoid time to settle before the motors move.
   */
@@ -675,82 +655,6 @@ static void stop_motion(void)
 
 	HAL_GPIO_WritePin(GPIOA, X_PUL_PIN | Y_PUL_PIN, GPIO_PIN_RESET);
 	HAL_GPIO_WritePin(GPIOA, SOLENOID_PIN, PEN_UP_LEVEL);
-}
-
-/**
-  * Handle the TIM1 / TIM2 reload flags: each one moves that motor one step.
-  * Called from the main loop and continuously while waiting for a move.
-  * Every TIM1 reload moves the X motor one step, and TIM2 moves the Y motor.
-  */
-static void handle_motor_flags(void)
-{
-	if (flag_x_step)
-	{
-		flag_x_step = false;
-
-		if (x_steps_left > 0)            /* ignore a reload that arrives after the move has ended */
-		{
-			bool x_forward = (HAL_GPIO_ReadPin(GPIOA, X_DIR_PIN) == POS_DIR);
-
-			/* Travel limits: refuse to step past MAX_X or below 0. Stop only the X timer, same as when its steps run out. */
-			if ((x_forward && x_pos >= (int32_t)MAX_X) || (!x_forward && x_pos <= 0))
-			{
-				x_steps_left = 0;
-			}
-			else
-			{
-				HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_SET);
-				HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_RESET);
-
-				if (x_forward)
-					x_pos++;
-				else
-					x_pos--;
-
-				x_steps_left--;
-			}
-
-			if (x_steps_left == 0)
-			{
-				HAL_TIM_PWM_Stop_IT(&htim1, TIM_CHANNEL_1);
-				x_finished_stage = true;
-			}
-		}
-	}
-
-	if (flag_y_step)
-	{
-		flag_y_step = false;
-
-		if (y_steps_left > 0)            /* ignore a reload that arrives after the move has ended */
-		{
-			bool y_forward = (HAL_GPIO_ReadPin(GPIOA, Y_DIR_PIN) == POS_DIR);
-
-			/* Travel limits: refuse to step past MAX_Y or below 0. Stop only the Y timer, same as when its steps run out. */
-			if ((y_forward && y_pos >= (int32_t)MAX_Y) || (!y_forward && y_pos <= 0))
-			{
-				y_steps_left = 0;
-			}
-			else
-			{
-				HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_SET);
-				HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_RESET);
-
-				if (y_forward)
-					y_pos++;
-				else
-					y_pos--;
-
-				y_steps_left--;
-			}
-
-			if (y_steps_left == 0)
-			{
-				HAL_TIM_PWM_Stop_IT(&htim2, TIM_CHANNEL_1);
-				y_finished_stage = true;
-			}
-		}
-	}
 }
 
 /**
@@ -789,14 +693,46 @@ static void write_space(void)
 }
 
 /**
+  * Draw one character, starting from the current pen position, and return once it is finished.
+  * Afterwards the pen is up at the start of the next letter (LETTER_ADVANCE steps to the right).
+  * Characters without a letter shape (e.g. a space) just move LETTER_ADVANCE with the pen up.
+  */
+static void write_letter(char c)
+{
+	const letter_t *l = letter_for_char((char)tolower((unsigned char)c));
+
+	if (l == NULL)
+	{
+		set_pen(false);
+		start_segment(LETTER_ADVANCE, 0);
+		wait_for_move();
+		return;
+	}
+
+	/* There are (num_points - 1) segments: stage i goes from point i to point i + 1 */
+	for (uint32_t stage = 0; stage + 1 < l->num_points; stage++)
+	{
+		int32_t dx = l->x[stage + 1] - l->x[stage];
+		int32_t dy = l->y[stage + 1] - l->y[stage];
+
+		wait_for_move();                 /* don't change the pen while the previous move is still running */
+		set_pen(l->pen_down[stage]);
+		start_segment(dx, dy);
+	}
+
+	wait_for_move();                     /* let the last segment finish */
+	set_pen(false);
+}
+
+/**
   * Absolute step position of the point at `angle` (radians) on a circle around (cx, cy).
-  * `radius` is in X steps. One X step covers the same distance as MAX_XY_RATIO (2.375) Y steps,
+  * `radius` is in X steps. One X step covers roughly the same distance as ARC_XY_RATIO (2.533) Y steps,
   * so the Y offset is stretched by that ratio to make the circle round on paper instead of an ellipse.
   */
 static void arc_point(int32_t cx, int32_t cy, float radius, float angle, int32_t *x, int32_t *y)
 {
 	*x = cx + (int32_t)lroundf(radius * cosf(angle));
-	*y = cy + (int32_t)lroundf(radius * 2.533 * sinf(angle));
+	*y = cy + (int32_t)lroundf(radius * ARC_XY_RATIO * sinf(angle));
 }
 
 /**
@@ -872,35 +808,24 @@ static bool draw_circle(int32_t cx, int32_t cy, float radius)
 }
 
 /**
-  * Draw one character, starting from the current pen position, and return once it is finished.
-  * Afterwards the pen is up at the start of the next letter (LETTER_ADVANCE steps to the right).
-  * Characters without a letter shape (e.g. a space) just move LETTER_ADVANCE with the pen up.
+  * Set a timer so it fires `freq` times per second.
+  * With the normal 6 MHz tick, TIM1 (16-bit ARR) can't go slower than ~91.6 Hz.
+  * If a slower speed is needed, the tick itself is slowed down by a whole-number factor.
   */
-static void write_letter(char c)
+static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr)
 {
-	const letter_t *l = letter_for_char((char)tolower((unsigned char)c));
+	/* Slowest rate this timer can do with the 6 MHz tick (TIM1: ~91.6 Hz, TIM2: ~0.0014 Hz) */
+	float min_freq = (float)TICK_FREQ / ((float)max_arr + 1.0f);
 
-	if (l == NULL)
-	{
-		set_pen(false);
-		start_segment(LETTER_ADVANCE, 0);
-		wait_for_move();
-		return;
-	}
+	uint32_t slow = 1;
+	if (freq < min_freq)
+		slow = (uint32_t)ceilf(min_freq / freq);   /* how many times slower the tick must be */
 
-	/* There are (num_points - 1) segments: stage i goes from point i to point i + 1 */
-	for (uint32_t stage = 0; stage + 1 < l->num_points; stage++)
-	{
-		int32_t dx = l->x[stage + 1] - l->x[stage];
-		int32_t dy = l->y[stage + 1] - l->y[stage];
+	float tick_freq = (float)TICK_FREQ / slow;
 
-		wait_for_move();                 /* don't change the pen while the previous move is still running */
-		set_pen(l->pen_down[stage]);
-		start_segment(dx, dy);
-	}
-
-	wait_for_move();                     /* let the last segment finish */
-	set_pen(false);
+	__HAL_TIM_SET_PRESCALER(htim, 12U * slow - 1);
+	__HAL_TIM_SET_AUTORELOAD(htim, (uint32_t)lroundf(tick_freq / freq) - 1);
+	htim->Instance->EGR = TIM_EGR_UG;            /* apply the new prescaler now and restart the count at 0 */
 }
 
 /**
@@ -994,6 +919,82 @@ static void run_drawings(void)
 	draw_circle(2000, 5000, 200);
 	draw_circle(2000, 5000, 400);
 	draw_circle(2000, 5000, 800);
+}
+
+/**
+  * Handle the TIM1 / TIM2 reload flags: each one moves that motor one step.
+  * Called from the main loop and continuously while waiting for a move.
+  * Every TIM1 reload moves the X motor one step, and TIM2 moves the Y motor.
+  */
+static void handle_motor_flags(void)
+{
+	if (flag_x_step)
+	{
+		flag_x_step = false;
+
+		if (x_steps_left > 0)            /* ignore a reload that arrives after the move has ended */
+		{
+			bool x_forward = (HAL_GPIO_ReadPin(GPIOA, X_DIR_PIN) == POS_DIR);
+
+			/* Travel limits: refuse to step past MAX_X or below 0. Stop only the X timer, same as when its steps run out. */
+			if ((x_forward && x_pos >= (int32_t)MAX_X) || (!x_forward && x_pos <= 0))
+			{
+				x_steps_left = 0;
+			}
+			else
+			{
+				HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_SET);
+				HAL_GPIO_WritePin(GPIOA, X_PUL_PIN, GPIO_PIN_RESET);
+
+				if (x_forward)
+					x_pos++;
+				else
+					x_pos--;
+
+				x_steps_left--;
+			}
+
+			if (x_steps_left == 0)
+			{
+				HAL_TIM_PWM_Stop_IT(&htim1, TIM_CHANNEL_1);
+				x_finished_stage = true;
+			}
+		}
+	}
+
+	if (flag_y_step)
+	{
+		flag_y_step = false;
+
+		if (y_steps_left > 0)            /* ignore a reload that arrives after the move has ended */
+		{
+			bool y_forward = (HAL_GPIO_ReadPin(GPIOA, Y_DIR_PIN) == POS_DIR);
+
+			/* Travel limits: refuse to step past MAX_Y or below 0. Stop only the Y timer, same as when its steps run out. */
+			if ((y_forward && y_pos >= (int32_t)MAX_Y) || (!y_forward && y_pos <= 0))
+			{
+				y_steps_left = 0;
+			}
+			else
+			{
+				HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_SET);
+				HAL_GPIO_WritePin(GPIOA, Y_PUL_PIN, GPIO_PIN_RESET);
+
+				if (y_forward)
+					y_pos++;
+				else
+					y_pos--;
+
+				y_steps_left--;
+			}
+
+			if (y_steps_left == 0)
+			{
+				HAL_TIM_PWM_Stop_IT(&htim2, TIM_CHANNEL_1);
+				y_finished_stage = true;
+			}
+		}
+	}
 }
 
 /**
