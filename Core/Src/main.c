@@ -146,6 +146,7 @@ static void write_letter(char c);
 static void arc_point(int32_t cx, int32_t cy, float radius, float angle, int32_t *x, int32_t *y);
 static bool draw_arc(int32_t cx, int32_t cy, float radius, float start_deg, float sweep_deg);
 static bool draw_circle(int32_t cx, int32_t cy, float radius);
+static bool draw_triangle(int32_t cx, int32_t cy, float side, float point_deg);
 static void timer_set_freq(TIM_HandleTypeDef *htim, float freq, uint32_t max_arr);
 static void start_segment(int32_t dx, int32_t dy);
 static void run_drawings(void); /* Temporary Function */
@@ -808,6 +809,51 @@ static bool draw_circle(int32_t cx, int32_t cy, float radius)
 }
 
 /**
+  * Draw an equilateral triangle centred on (cx, cy) in absolute steps.
+  *   side:      edge length in X steps (the Y axis is scaled by ARC_XY_RATIO automatically)
+  *   point_deg: direction the tip points. 0 = +X (right), 90 = +Y (up), 180 = left, 270 = down
+  * The corners sit on a circle of radius side / sqrt(3) around the centre, 120 degrees apart.
+  * Returns false (and moves nothing) if any corner would leave the travel area.
+  */
+static bool draw_triangle(int32_t cx, int32_t cy, float side, float point_deg)
+{
+	if (side <= 0.0f)
+		return false;
+
+	float r     = side / sqrtf(3.0f);                /* centre-to-corner distance */
+	float start = point_deg * (PI_F / 180.0f);
+	float step  = 2.0f * PI_F / 3.0f;                /* 120 degrees between corners */
+
+	int32_t x, y;
+	for (uint32_t i = 0; i < 3; i++)
+	{
+		arc_point(cx, cy, r, start + step * (float)i, &x, &y);
+		if (x < 0 || x > (int32_t)MAX_X || y < 0 || y > (int32_t)MAX_Y)
+			return false;
+	}
+
+	/* Travel to the tip with the pen up */
+	arc_point(cx, cy, r, start, &x, &y);
+	wait_for_move();
+	set_pen(false);
+	start_segment(x - x_pos, y - y_pos);
+
+	/* Draw the three edges, ending back at the tip (i = 3 wraps around to the first corner) */
+	for (uint32_t i = 1; i <= 3; i++)
+	{
+		arc_point(cx, cy, r, start + step * (float)i, &x, &y);
+
+		wait_for_move();
+		set_pen(true);
+		start_segment(x - x_pos, y - y_pos);
+	}
+
+	wait_for_move();
+	set_pen(false);
+	return true;
+}
+
+/**
   * Set a timer so it fires `freq` times per second.
   * With the normal 6 MHz tick, TIM1 (16-bit ARR) can't go slower than ~91.6 Hz.
   * If a slower speed is needed, the tick itself is slowed down by a whole-number factor.
@@ -904,21 +950,33 @@ static void start_segment(int32_t dx, int32_t dy)
  */
 static void run_drawings(void)
 {
-//	/* Move to the starting position with the pen up, and wait until both motors have arrived */
-//	set_pen(false);
-//	start_segment(500, 5000);
-//	wait_for_move();
-//
-//	write_word("Hi");
-//	write_space();
-//
-//	/* Draw a circle and half circle */
-//	draw_circle(2000, 5000, 800);
-//	draw_arc(1000, 7000, 800, 0.0f, 180.0f);
+	/* Move to the starting position with the pen up, and wait until both motors have arrived */
+	set_pen(false);
+	start_segment(1000, 8000);
+	wait_for_move();
 
-	draw_circle(2000, 5000, 200);
-	draw_circle(2000, 5000, 400);
+	write_word("Hello");
+	write_space();
+	write_word("World");
+
 	draw_circle(2000, 5000, 800);
+	draw_circle(2000, 5000, 600);
+	draw_circle(2000, 5000, 400);
+
+	/* Four equilateral triangles around the largest circle, each pointing away from it.
+	   The base of each sits a small gap outside the circle; its centre is a further r / 2 out
+	   (r / 2 is the distance from a triangle's centre to the middle of its base). */
+	const float tri_side   = 300.0f;
+	const float tri_gap    = 50.0f;
+	const float tri_offset = 800.0f + tri_gap + (tri_side / sqrtf(3.0f)) / 2.0f;
+	const float tri_dirs[] = {90.0f, 270.0f, 180.0f, 0.0f};   /* up, down, left, right */
+
+	for (uint32_t i = 0; i < 4; i++)
+	{
+		int32_t tx, ty;
+		arc_point(2000, 5000, tri_offset, tri_dirs[i] * (PI_F / 180.0f), &tx, &ty);
+		draw_triangle(tx, ty, tri_side, tri_dirs[i]);
+	}
 }
 
 /**
